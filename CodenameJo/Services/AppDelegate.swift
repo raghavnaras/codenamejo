@@ -9,6 +9,11 @@ final class AppDelegate: NSObject, UIApplicationDelegate {
         _ application: UIApplication,
         didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]? = nil
     ) -> Bool {
+        #if JO_QA
+        return true
+        #else
+        // Unit tests inject their own providers and must not warm models or refresh accounts.
+        if ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil { return true }
         // MARK: - Notification routing
         // First: a notification that launched the app is delivered during launch, so a delegate
         // installed later never hears about that tap.
@@ -68,6 +73,7 @@ final class AppDelegate: NSObject, UIApplicationDelegate {
         }
 
         return true
+        #endif
     }
 
     @objc private func didBecomeActive() {

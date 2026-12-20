@@ -3,6 +3,7 @@ import FactoryKit
 import SwiftUI
 import UIKit
 
+#if !targetEnvironment(macCatalyst)
 @main
 struct CodenameJoApp: App {
     @UIApplicationDelegateAdaptor(AppDelegate.self) var appDelegate
@@ -11,6 +12,7 @@ struct CodenameJoApp: App {
     @AppStorage(AppearanceSetting.storageKey) private var appearance = AppearanceSetting.system
 
     init() {
+        guard ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] == nil else { return }
         // First line of our own code that runs, so this leg covers dyld, the Swift runtime and
         // framework loads. See `LaunchTiming`.
         LaunchTiming.mark("pre-main")
@@ -44,6 +46,7 @@ struct CodenameJoApp: App {
     }
 }
 
+#endif
 
 struct RootView<Interactor: ViewWithModelLifecycleObserver<RootViewModel> & RootViewHandler>: View {
     @StateObject var viewModel: RootViewModel
@@ -54,12 +57,18 @@ struct RootView<Interactor: ViewWithModelLifecycleObserver<RootViewModel> & Root
 
     var body: some View {
         Group {
-            if !hasCompletedOnboarding {
+            if ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil {
+                Color.clear
+            } else if !hasCompletedOnboarding {
                 OnboardingFlowComponent.make()
             } else if !backend.isSignedIn {
                 Step1SignInViewComponent.make(onComplete: {})
             } else {
+                #if targetEnvironment(macCatalyst)
+                DesktopWorkspaceComponent.make()
+                #else
                 ContentView()
+                #endif
             }
         }
         .bind(observer: interactor, viewModel: viewModel)

@@ -65,12 +65,12 @@ final class WorkspaceProfileTests: XCTestCase {
         var outgoing = UserProfile()
         outgoing.appearance = "dark"
         outgoing.archiveAfterReply = true
-        outgoing.draftsOnlyByAccount = ["personal@example.test": true]
+        outgoing.draftsOnlySafeguardByAccount = ["personal@example.test": true]
         let incoming = try outgoing.replacingWorkspaceSettings(with: UserProfile())
         XCTAssertEqual(incoming.appearance, "dark")
         // A filing rule answers for the account, so a switch must not clear it (#798).
         XCTAssertEqual(incoming.archiveAfterReply, true)
-        XCTAssertNil(incoming.draftsOnlyByAccount)
+        XCTAssertNil(incoming.draftsOnlySafeguardByAccount)
     }
 
     func testPreparationCombinesAccountSettingsWithDestinationOverrides() throws {
@@ -78,15 +78,12 @@ final class WorkspaceProfileTests: XCTestCase {
         account.threadQueue = true
         account.mailHeadersOnly = true
         account.agentLedEmailSessions = false
-        account.suggestedActions = true
         var work = UserProfile()
-        work.suggestedActions = false
         work.triageScope = "all"
         let effective = try account.replacingWorkspaceSettings(with: work)
         XCTAssertEqual(effective.threadQueue, true)
         XCTAssertEqual(effective.mailHeadersOnly, true)
         XCTAssertEqual(effective.agentLedEmailSessions, false)
-        XCTAssertEqual(effective.suggestedActions, false)
         XCTAssertEqual(effective.triageScope, "all")
     }
 

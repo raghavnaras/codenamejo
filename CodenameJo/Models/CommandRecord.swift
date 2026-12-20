@@ -26,6 +26,19 @@ struct CommandRecord: Codable, Identifiable, Hashable {
         case failed
         case pending
         case cancelled
+        case partial
+        case conversational
+        case unknown
+    }
+
+    static func outcome(steps: [TurnStep], interrupted: Bool) -> CommandStatus {
+        if interrupted { return .cancelled }
+        if steps.isEmpty { return .conversational }
+        if steps.contains(where: \.isRunning) { return .unknown }
+        let failed = steps.filter(\.failed).count
+        if failed == steps.count { return .failed }
+        if failed > 0 { return .partial }
+        return .success
     }
 
     /// One tool the assistant ran during the turn: the persisted twin of `TurnStep`, which can't
@@ -35,6 +48,10 @@ struct CommandRecord: Codable, Identifiable, Hashable {
         /// The broker's own measurement, where there was one. A reported 0 means unknown, so it is
         /// stored as nil.
         var milliseconds: Int?
+        var outcome: String? = nil
+        var callID: String? = nil
+        var reason: String? = nil
+        var targetHash: String? = nil
     }
 
     /// One delegated backend response on Live: when it finished, counted from the hand-off, and what it called.
@@ -48,8 +65,35 @@ struct CommandRecord: Codable, Identifiable, Hashable {
         /// The user's last word to the hand-off; first step of a delegation only.
         var handoffMs: Int?
         var userSpokeMs: Int?
+        var responseID: String? = nil
+        var delegationID: String? = nil
+        var turnID: String? = nil
+        var inputTurn: Int? = nil
+        var requestStartedAt: Date? = nil
+        var requestFinishedAt: Date? = nil
     }
     var brainSteps: [BrainStep]?
+    var feedbackID: UUID? = nil
+
+    func preservingTerminalAttempts(from previous: CommandRecord?) -> CommandRecord {
+        guard let previous else { return self }
+        var record = self
+        var steps = record.toolSteps ?? []
+        for prior in previous.toolSteps ?? [] {
+            guard let id = prior.callID,
+                  ["success", "refused", "failed", "cancelled", "partial", "unknown"].contains(prior.outcome ?? "") else { continue }
+            if let index = steps.firstIndex(where: { $0.callID == id }) { steps[index] = prior }
+            else { steps.append(prior) }
+        }
+        record.toolSteps = steps.isEmpty ? nil : steps
+        record.feedbackID = record.feedbackID ?? previous.feedbackID
+        if steps.contains(where: { $0.outcome == "refused" }) {
+            record.status = steps.contains(where: { $0.outcome == "success" }) ? .partial : .failed
+        } else if record.feedbackID != nil, record.status == .pending || record.status == .conversational {
+            record.status = .success
+        }
+        return record
+    }
 
     /// Appended to a reply the user cut off, so a transcript can't read it as complete.
     /// Deliberately not shared with `ClaudeVoiceClient`'s marker, which tells the model instead.
@@ -107,5 +151,25 @@ extension CommandRecord {
 
     static func icon(for service: String) -> String {
         knownServices.first { $0.name == service }?.icon ?? "waveform"
+    }
+}
+
+extension CommandRecord {
+    /// The display category for a turn or background job; it does not route tools.
+    static func inferService(from text: String) -> String {
+        let lower = text.lowercased()
+        if lower.contains("email") || lower.contains("gmail") || lower.contains("inbox")
+            || lower.contains("mail") { return "Gmail" }
+        if lower.contains("granola") { return "Granola" }
+        if lower.contains("slack") { return "Slack" }
+        if lower.contains("github") || lower.contains("pull request") || lower.contains("pr ")
+            || lower.contains("issue") || lower.contains("repo") || lower.contains("merge")
+            || lower.contains("workflow") { return "GitHub" }
+        if lower.contains("notion") || lower.contains("page") || lower.contains("doc")
+            || lower.contains("note") || lower.contains("database") { return "Notion" }
+        if lower.contains("calendar") || lower.contains("meeting") || lower.contains("schedule")
+            || lower.contains("invite") || lower.contains("invitation")
+            || lower.contains("event") { return "Calendar" }
+        return "General"
     }
 }

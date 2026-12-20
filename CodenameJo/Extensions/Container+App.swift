@@ -11,9 +11,6 @@ extension Container {
     var workspaceProfileRows: Factory<WorkspaceProfileRows> {
         self { WorkspaceProfileRows(dbPool: Container.shared.localContext().dbPool) }
     }
-    var emailCategoryRows: Factory<EmailCategoryRows> {
-        self { EmailCategoryRows(dbPool: Container.shared.localContext().dbPool) }
-    }
     var customCommandRows: Factory<CustomCommandRows> {
         self { CustomCommandRows(dbPool: Container.shared.localContext().dbPool) }
     }
@@ -24,6 +21,7 @@ extension Container {
     var profileDossier: Factory<ProfileDossierLearner> {
         self { ProfileDossierLearner(rows: Container.shared.workspaceProfileRows()) }.singleton
     }
+    var unsubscribeHTTP: Factory<any HTTPDataTransport> { self { UnsubscribeHTTPTransport() }.singleton }
     var providerHTTP: Factory<any HTTPDataTransport> { self { URLSessionDataTransport() }.singleton }
     /// The Google token server and Google's revoke endpoint.
     var tokenServerHTTP: Factory<any HTTPDataTransport> { self { URLSessionDataTransport() }.singleton }
@@ -45,6 +43,13 @@ extension Container {
         self { MainActor.assumeIsolated { KeychainTokenProvider() } }.singleton
     }
     var voiceTransportQueue: Factory<AudioQueue> { self { AudioQueue() }.singleton }
+    var voiceDiagnostics: Factory<VoiceDiagnostics> { self { VoiceDiagnostics() }.singleton }
+    var userFeedback: Factory<UserFeedback> {
+        self { MainActor.assumeIsolated { UserFeedback() } }.singleton
+    }
+    @MainActor var voiceAudioHandoff: Factory<VoiceAudioHandoff> {
+        self { MainActor.assumeIsolated { VoiceAudioHandoff() } }.singleton
+    }
     var voiceAudioConfiguration: Factory<any VoiceAudioConfiguration> {
         self { Container.shared.watchAudioRouter().audioConfiguration() }
     }
@@ -64,6 +69,15 @@ extension Container {
     }
 
     var workspaceProfiles: Factory<WorkspaceProfileStore> { self { MainActor.assumeIsolated { WorkspaceProfileStore() } }.singleton }
+
+    #if targetEnvironment(macCatalyst)
+    var desktopFeedPreview: Factory<DesktopFeedPreview> {
+        self { MainActor.assumeIsolated { DesktopFeedPreview() } }.singleton
+    }
+    var desktopEmailReader: Factory<DesktopEmailReader> {
+        self { MainActor.assumeIsolated { DesktopEmailReader() } }.singleton
+    }
+    #endif
 
     var contactStore: Factory<ContactStore> {
         self { ContactStore(database: Container.shared.localContext().dbPool) }
@@ -128,6 +142,16 @@ extension Container {
         self { MainActor.assumeIsolated { DispatchJobStore() } }
             .singleton
     }
+
+    var applicationTasks: Factory<ApplicationTasks> {
+        self { MainActor.assumeIsolated { ApplicationTasks() } }.singleton
+    }
+
+    #if targetEnvironment(macCatalyst)
+    var backgroundBrowsers: Factory<BackgroundBrowserStore> {
+        self { MainActor.assumeIsolated { BackgroundBrowserStore() } }.singleton
+    }
+    #endif
 
     /// Writes the assistant performed, with a link to each item
     /// (`record_type = "action"`, written by the broker).

@@ -7,15 +7,38 @@ enum SpokenCommand: Equatable {
     /// Hang up. The same operation as the red button and the Live Activity's X.
     case endCall
 
+    /// Rebuild the live session without waiting for its tools or deleting saved data.
+    case resetCall
+
     /// The phrase, matched whole. `nil` for everything else, which is nearly
     /// everything the user ever says.
     static func match(_ text: String) -> SpokenCommand? {
         let phrase = normalized(text)
         guard !phrase.isEmpty else { return nil }
+        if resetCallPhrases.contains(phrase) { return .resetCall }
         return endCallPhrases.contains(phrase) ? .endCall : nil
     }
 
+    /// Live exit control accepts only an explicit call/session request, never an email decision.
+    static func explicitlyEndsSession(_ text: String) -> Bool {
+        guard !CalendarRSVPQueuePolicy.refusesEndSession(for: text) else { return false }
+        let spoken = text.replacingOccurrences(of: #"\[\s*(?:inhale|exhale|breath|breathing|sigh)\s*\]"#,
+            with: " ", options: [.regularExpression, .caseInsensitive])
+        var phrase = normalized(spoken)
+        let prefixes = ["yeah ", "yes ", "yep ", "okay ", "ok ", "well ", "uh ", "um ",
+            "i guess ", "i think ", "lets ", "please ", "just ", "go ahead and ",
+            "can you ", "could you ", "would you ", "i want to ", "id like to "]
+        while let prefix = prefixes.first(where: { phrase.hasPrefix($0) }) { phrase.removeFirst(prefix.count) }
+        phrase = normalized(phrase)
+        return endCallPhrases.subtracting(["im done", "i am done"]).contains(phrase)
+    }
+
     // MARK: - Internals
+
+    private static let resetCallPhrases: Set<String> = [
+        "jo reset", "joe reset", "reset jo", "reset joe",
+        "jo force reset", "joe force reset", "force reset jo", "force reset joe",
+    ]
 
     /// Every accepted wording, normalized (`i'm` is `im`). No `mute`/`unmute`: a muted track sends
     /// silence, so "unmute" could never be heard.

@@ -17,6 +17,40 @@ enum CustomCommandRules {
         raw.split(whereSeparator: \.isWhitespace).joined(separator: " ").lowercased()
     }
 
+    static func matching(_ raw: String, commands: [CustomCommand]) -> CustomCommand? {
+        let keyword = normalise(raw)
+        if let exact = commands.first(where: { $0.keyword == keyword }) { return exact }
+        func spoken(_ value: String) -> String {
+            normalise(value.map { "-‐‑‒–—".contains($0) ? " " : String($0) }.joined())
+        }
+        let matches = commands.filter { spoken($0.keyword) == spoken(keyword) }
+        return matches.count == 1 ? matches[0] : nil
+    }
+
+    /// Return only the named command; unrelated steps must never enter a run's context.
+    static func run(keyword raw: String, commands: [CustomCommand]) -> Result<String, Refusal> {
+        let keyword = normalise(raw)
+        guard !keyword.isEmpty else {
+            return .failure(Refusal("Specify the saved command's exact keyword. No command was run."))
+        }
+        guard let command = matching(keyword, commands: commands) else {
+            return .failure(Refusal("There is no saved command called \"\(keyword)\". No command was run. Do not guess another command."))
+        }
+        guard command.enabled else {
+            return .failure(Refusal("\"\(keyword)\" is switched off. No command was run."))
+        }
+        guard !command.actions.isEmpty else {
+            return .failure(Refusal("\"\(keyword)\" has no steps. No command was run."))
+        }
+        let steps = command.actions.enumerated().map { "  \($0.offset + 1). \($0.element.line)" }
+            .joined(separator: "\n")
+        return .success("The saved command \"\(keyword)\". The numbered steps are the only instructions — "
+            + "do those, in order, and nothing else. Saying the keyword was the user's yes: run every step "
+            + "without reading it back or waiting for a confirming turn, then say what each one did. "
+            + "Keep the original email IDs and account for all steps about that email, even if an earlier "
+            + "step advances the queue. Never apply a remaining step to the next email.\n" + steps)
+    }
+
     // MARK: - Steps
 
     /// **Every tool, labelled with whether a command may use it as a step.** Not a safety gate
@@ -59,6 +93,10 @@ enum CustomCommandRules {
         // Granola
         "granola_list_meetings": true, "granola_get_meeting": true, "granola_action_items": true,
 
+        // Notion: resolve the destination anew from the captured source on each run.
+        "notion-search": true, "notion-fetch": true, "notion-list-recent-pages": true,
+        "notion-query-data-sources": true, "notion-create-pages": true, "notion-update-page": true,
+
         // GitHub
         "github_get_me": true, "github_search_repositories": true, "github_list_pull_requests": true,
         "github_pull_request_read": true, "github_search_pull_requests": true, "github_list_issues": true,
@@ -72,7 +110,7 @@ enum CustomCommandRules {
         // A step that switches a rule switches it again on every run, including back on.
         "set_rule": false,
         // Each would change something every time the keyword is said.
-        "feed_items": false, "coach_capability": false, "set_mail_mode": false,
+        "feed_items": false, "coach_capability": false,
         "switch_profile": false, "create_profile": false, "rename_profile": false,
         "end_session": false, "stop_listening": false,
         // A command that edits, lists or runs commands can rewrite or invoke itself.
@@ -119,6 +157,15 @@ enum CustomCommandRules {
         !actions.isEmpty && actions.allSatisfy { receiptTools.contains($0.tool.lowercased()) } ? .receipt : .answer
     }
 
+    static func accountRefusal(_ actions: [CommandAction], account: String?) -> String? {
+        for label in actions.compactMap(\.resolvedLabel) where label.effectiveScope == .savedAccount {
+            if account?.caseInsensitiveCompare(label.account) != .orderedSame {
+                return "This command is restricted to \(label.account). Choose an email in that inbox or change its label scope in Commands. Nothing was started."
+            }
+        }
+        return nil
+    }
+
     /// Keep the steps that say something. A step **shaped** wrong (no tool) is dropped — a
     /// command worth having with two of its three steps should not be lost over the third. A
     /// step naming a tool a command may not call is **refused by name**: dropping it would save
@@ -132,7 +179,7 @@ enum CustomCommandRules {
                 return .failure(Refusal("A command can't \(describe(tool)) as one of its steps. Leave that step "
                     + "out and save the rest, or tell the user to ask for it in the moment instead."))
             }
-            steps.append(CommandAction(tool: tool, detail: action.detail.trimmingCharacters(in: .whitespacesAndNewlines)))
+            steps.append(CommandAction(tool: tool, detail: action.detail.trimmingCharacters(in: .whitespacesAndNewlines), resolvedLabel: action.resolvedLabel))
         }
         return .success(steps)
     }
@@ -165,8 +212,9 @@ enum CustomCommandRules {
         reserved.contains(keyword.replacingOccurrences(of: "['\u{2019}\u{02BC}]", with: "", options: .regularExpression))
     }
 
-    struct Refusal: Error, Equatable {
+    struct Refusal: LocalizedError, Equatable {
         let sentence: String
+        var errorDescription: String? { sentence }
         init(_ sentence: String) { self.sentence = sentence }
     }
 

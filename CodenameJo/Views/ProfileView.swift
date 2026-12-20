@@ -10,6 +10,7 @@ protocol ProfileViewHandler {
     func requestDeleteAccount(viewModel: ProfileViewModel)
     func confirmDeleteAccount(viewModel: ProfileViewModel)
     func voiceNotesSwitched(viewModel: ProfileViewModel)
+    func cancelGoogleConnect(viewModel: ProfileViewModel)
     func connectGoogle(viewModel: ProfileViewModel)
     func reconnectGoogle(_ email: String, viewModel: ProfileViewModel)
     func removeGoogle(_ email: String, viewModel: ProfileViewModel)
@@ -50,11 +51,9 @@ struct ProfileView<Interactor: ViewWithModelLifecycleObserver<ProfileViewModel> 
     /// key, so a view model copy would be a second source of truth.
     @AppStorage(AppearanceSetting.storageKey) private var appearance = AppearanceSetting.system
 
-    /// Must match `DraftsOnly.isOn`'s default, or the switch shows a state the session does not use.
-    @AppStorage(DraftsOnly.storageKey) private var draftsOnly = true
+    @AppStorage(MailFooter.storageKey) private var mailFooterEnabled = false
 
-    /// Per-inbox answers that narrow `draftsOnly`. Empty means none answered, and a missing
-    /// entry reads as the account-wide fallback.
+    /// Which inboxes have the Drafts-only safeguard on. Empty or a missing entry reads as off.
     @AppStorage(DraftsOnly.byAccountStorageKey) private var draftsOnlyByAccount = Data()
 
     /// Must match `MailHeadersOnly.isOn`'s default, or the switch describes behaviour nobody gets.
@@ -63,9 +62,11 @@ struct ProfileView<Interactor: ViewWithModelLifecycleObserver<ProfileViewModel> 
     /// Optional because the default is the account's `voice_notes` column, so absent
     /// (*never chosen*) differs from *chosen false*.
     @AppStorage(VoiceSettings.Key.voiceNotes) private var voiceNotesChoice: Bool?
-    @AppStorage(LocalVoice.storageKey) private var localVoice = LocalVoice.paradee.rawValue
+    @AppStorage(LocalVoice.storageKey) private var localVoice = LocalVoice.current.rawValue
     @ObservedObject private var localSpeech = Container.shared.localSpeech()
+    @ObservedObject private var voiceSession = Container.shared.realtimeService()
     @AppStorage(LocalVoiceSettings.allLocalKey) private var allLocal = false
+    @AppStorage(JoTips.storageKey) private var joTips = true
     @AppStorage(VoiceNotesDefault.ownerKey) private var voiceNotesOwner: String?
 
     private var voiceNotes: Binding<Bool> {
@@ -103,6 +104,19 @@ struct ProfileView<Interactor: ViewWithModelLifecycleObserver<ProfileViewModel> 
                         .listRowInsets(EdgeInsets(top: 8, leading: 0, bottom: 0, trailing: 0))
 
                     accountHeaderSection
+                    #if targetEnvironment(macCatalyst)
+                    Section {
+                        NavigationLink { DesktopConnectionsComponent.make() } label: {
+                            SettingsRow.label("Connections", icon: "link", detail: "Manage your email, Slack, and other connected services.")
+                        }
+                            .accessibilityIdentifier("settings_connections")
+                        NavigationLink { FeedOrderComponent.make() } label: {
+                            SettingsRow.label("Feed sections", icon: "line.3.horizontal.decrease", detail: "Choose which mail, calendar, and Slack sections appear, and drag them into order.")
+                        }.accessibilityIdentifier("settings_feed_order")
+                    } header: {
+                        SettingsRow.header("Your workspace")
+                    }
+                    #endif
                     voiceSection
                     Section {
                         NavigationLink("OpenAI key") { OpenAIKeyView() }
@@ -114,11 +128,14 @@ struct ProfileView<Interactor: ViewWithModelLifecycleObserver<ProfileViewModel> 
                         NavigationLink("Commands") { CustomCommandsComponent.make() }
                             .accessibilityIdentifier("settings_commands")
                     } footer: {
-                        Text("Words you've saved by voice, and the steps each one runs.")
+                        Text("View built-in actions. Add, edit, or pause your saved commands.")
                     }
                     notificationsSection
                     // Only drawn once there is a mailbox to list.
-                    if !viewModel.gmailAccounts.isEmpty { sendingSection }
+                    if !viewModel.gmailAccounts.isEmpty {
+                        safeguardsSection
+                        signatureSection
+                    }
                     // The notification automation trigger this relies on is iOS 27's.
                     if #available(iOS 27, *) { messagesSection }
                     privacySection
@@ -135,6 +152,12 @@ struct ProfileView<Interactor: ViewWithModelLifecycleObserver<ProfileViewModel> 
                 .listStyle(.insetGrouped)
                 .scrollContentBackground(.hidden)
                 .frame(maxWidth: 700)
+                #if targetEnvironment(macCatalyst)
+                .environment(\.defaultMinListRowHeight, 54)
+                .listSectionSpacing(20)
+                .contentMargins(.vertical, 8)
+                .frame(maxWidth: .infinity)
+                #endif
             }
             .navigationTitle("")
             .navigationBarTitleDisplayMode(.inline)
@@ -206,7 +229,7 @@ struct ProfileView<Interactor: ViewWithModelLifecycleObserver<ProfileViewModel> 
                         }
                     }
                 }
-                .padding(.vertical, 2)
+                .padding(.vertical, 10)
                 .listRowBackground(Theme.surface)
                 .accessibilityIdentifier("accountHeader")
             } header: {
@@ -221,7 +244,15 @@ struct ProfileView<Interactor: ViewWithModelLifecycleObserver<ProfileViewModel> 
     /// The voice decisions that belong to the user: whether the Note action is available.
     private var voiceSection: some View {
         Section {
-            // `VoiceSettings.voiceNotes` says what off stops and why turning it back on takes a relaunch.
+            Toggle(isOn: $joTips) {
+                SettingsRow.label("Jo tips", icon: "lightbulb",
+                    detail: "Quick tips between emails. Changes apply to your next call.")
+            }
+            .tint(Theme.toggleOn)
+            .accessibilityIdentifier("joTipsToggle")
+            .listRowBackground(Theme.surface)
+
+            #if !targetEnvironment(macCatalyst)
             Toggle(isOn: voiceNotes) {
                 SettingsRow.label(
                     "Voice notes",
@@ -236,8 +267,13 @@ struct ProfileView<Interactor: ViewWithModelLifecycleObserver<ProfileViewModel> 
             .tint(Theme.toggleOn)
             .accessibilityIdentifier("voiceNotesToggle")
             .listRowBackground(Theme.surface)
+            #endif
 
             Toggle(isOn: $allLocal) {
+                #if targetEnvironment(macCatalyst)
+                SettingsRow.label("Fully local mode", icon: "desktopcomputer",
+                    detail: "Use on-device speech recognition and the Mac’s system voice. Gmail actions use your direct Google connection. When this is off, Jo uses Live voice and the system voice can step in if the call drops.")
+                #else
                 SettingsRow.label(
                     "Fully local mode",
                     icon: "iphone.and.arrow.forward",
@@ -249,6 +285,7 @@ struct ProfileView<Interactor: ViewWithModelLifecycleObserver<ProfileViewModel> 
                         + "voice still steps in on its own whenever the live call can't connect "
                         + "or drops, keeping your mail and calendar while there's a connection."
                 )
+                #endif
             }
             .tint(Theme.toggleOn)
             .accessibilityIdentifier("allLocalToggle")
@@ -262,11 +299,15 @@ struct ProfileView<Interactor: ViewWithModelLifecycleObserver<ProfileViewModel> 
                 Text(localVoiceDetail)
                     .font(.system(size: 12))
                     .foregroundStyle(Theme.textTertiary)
-                Button("Hear a sample") {
+                Button(localSpeech.isPreviewing ? "Playing sample…" : "Hear a sample") {
                     localSpeech.preview(LocalVoice(rawValue: localVoice) ?? .paradee)
                 }
                 .font(.system(size: 13, weight: .medium))
                 .foregroundStyle(Theme.accent)
+                .disabled(localSpeech.isPreviewing || voiceSession.isConversing)
+                if let message = localSpeech.previewMessage {
+                    Text(message).font(.caption).foregroundStyle(.secondary)
+                }
             }
             .accessibilityIdentifier("localVoicePicker")
             .listRowBackground(Theme.surface)
@@ -337,52 +378,61 @@ struct ProfileView<Interactor: ViewWithModelLifecycleObserver<ProfileViewModel> 
         }
     }
 
-    // MARK: - Sending
+    // MARK: - Safeguards
 
-    /// Whether each connected inbox sends mail or only writes drafts. See `DraftsOnly`.
-    /// No account-wide switch: new inboxes are answered for when they connect (`ConnectionsService.claimNewInboxes`).
-    private var sendingSection: some View {
+    /// The Drafts-only safeguard, per connected inbox. See `DraftsOnly`.
+    private var safeguardsSection: some View {
         Section {
             ForEach(viewModel.gmailAccounts, id: \.self) { email in
-                let isDrafting = DraftsOnly.isOn(
-                    for: email, in: draftsOnlyByAccount, fallback: draftsOnly)
-                Toggle(isOn: sendsBinding(for: email)) {
+                let isDrafting = DraftsOnly.isOn(for: email, in: draftsOnlyByAccount)
+                Toggle(isOn: draftsOnlyBinding(for: email)) {
                     SettingsRow.label(
                         email,
                         icon: isDrafting ? "tray.and.arrow.down" : "paperplane",
                         detail: isDrafting
-                            ? "Mail waits in your Drafts until you send it"
-                            : "Mail goes out as soon as you ask"
+                            ? "Drafts only: mail waits in your Drafts until you send it"
+                            : "Jo sends or drafts, as you ask"
                     )
                 }
                 .tint(Theme.toggleOn)
-                .accessibilityIdentifier("sendsToggle_\(email)")
+                .accessibilityIdentifier("draftsOnlyToggle_\(email)")
                 .listRowBackground(Theme.surface)
             }
         } header: {
-            SettingsRow.header("Sending")
+            SettingsRow.header("Safeguards")
         } footer: {
             SettingsRow.footer(
-                "Each inbox decides for itself. On, mail goes the moment you ask. Off, the "
-                    + "default: nothing is sent from it — replies and forwards are written into "
-                    + "that mailbox's Gmail Drafts and you send them yourself. A newly "
-                    + "connected inbox always starts off. Reading, searching, archiving and "
-                    + "labelling are unaffected either way."
+                "Drafts only, per inbox. Off, the default: Jo sends when you say send and drafts "
+                    + "when you say draft. On: nothing is sent from that inbox — replies and "
+                    + "forwards are written into its Gmail Drafts and you send them yourself. "
+                    + "Reading, searching, archiving and labelling are unaffected either way."
             )
         }
     }
 
-    /// On means the inbox sends, the inverse of the stored `draftsOnly` answer. Goes through the
-    /// `@AppStorage` value so SwiftUI registers the dependency and the row redraws.
-    private func sendsBinding(for email: String) -> Binding<Bool> {
-        Binding(
-            get: {
-                !DraftsOnly.isOn(for: email, in: draftsOnlyByAccount, fallback: draftsOnly)
-            },
-            set: {
-                draftsOnlyByAccount =
-                    DraftsOnly.setting(!$0, for: email, in: draftsOnlyByAccount)
+    /// The linked Jo signature on outgoing mail. See `MailFooter`.
+    private var signatureSection: some View {
+        Section {
+            Toggle(isOn: $mailFooterEnabled) {
+                SettingsRow.label(
+                    "Sent via Codename Jo",
+                    icon: "signature",
+                    detail: "Add a linked Jo signature to outgoing emails and drafts."
+                )
             }
+            .tint(Theme.toggleOn)
+            .accessibilityIdentifier("mailFooterToggle")
+            .listRowBackground(Theme.surface)
+        } header: {
+            SettingsRow.header("Signature")
+        }
+    }
+
+    /// Goes through the `@AppStorage` value so SwiftUI registers the dependency and the row redraws.
+    private func draftsOnlyBinding(for email: String) -> Binding<Bool> {
+        Binding(
+            get: { DraftsOnly.isOn(for: email, in: draftsOnlyByAccount) },
+            set: { draftsOnlyByAccount = DraftsOnly.setting($0, for: email, in: draftsOnlyByAccount) }
         )
     }
 
@@ -800,6 +850,7 @@ final class ProfileViewInteractor: ViewModelInteractor<ProfileViewModel> {
 }
 
 extension ProfileViewInteractor: ProfileViewHandler {
+
     func refresh(viewModel: ProfileViewModel) {
         Task {
             await self.connections.refresh()
@@ -862,6 +913,10 @@ extension ProfileViewInteractor: ProfileViewHandler {
 
     func connectGoogle(viewModel: ProfileViewModel) {
         connections.connectGmail()
+    }
+
+    func cancelGoogleConnect(viewModel: ProfileViewModel) {
+        connections.cancelGoogleConnect()
     }
 
     func reconnectGoogle(_ email: String, viewModel: ProfileViewModel) {

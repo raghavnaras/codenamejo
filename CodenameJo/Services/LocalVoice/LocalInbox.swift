@@ -79,7 +79,7 @@ final class LocalInbox {
         return current == nil ? nil : line
     }
 
-    /// A spoken queue command — next, archive, delete, spam — acted on, with what to say. Nil
+    /// A spoken queue command — archive, next, delete, spam — acted on, with what to say. Nil
     /// when the words are not one, so the turn goes to `answer` or the brain.
     func command(_ transcript: String) async -> String? {
         guard let current else { return nil }
@@ -195,9 +195,7 @@ final class LocalInbox {
         current = Email(step: output)
         let progress = await queue.progress
         standingOnJSON = await queue.standingOnJSON
-        onFocus?(tracker.applyTriage(output: output, queuePosition: progress?.position, queueTotal: progress?.queued,
-                                     displayPosition: progress?.displayPosition,
-                                     displayTotal: progress?.displayQueued))
+        onFocus?(tracker.applyTriage(output: output, progress: progress))
         Container.shared.triageQueue().applyLocal(progress)
         guard let current else { return "That's everything in your inbox for now." }
         return lead + (await summary(of: current, step: output))
@@ -216,7 +214,7 @@ final class LocalInbox {
         if engine == .openAI, let key = LiveEmailPresentation.Key.step(step),
            let prepared = await FullDuplexBroker.prepareEmail(key, scope: ProfileRuntime.snapshot),
            let body = prepared.spokenBody {
-            text = [body, prepared.suggestionForSpeech(enabled: true)].compactMap { $0 }.joined(separator: " ")
+            text = body
         }
         if text == nil, LocalVoiceBrain.onDeviceAvailable {
             let content = await Self.content(of: email)

@@ -73,7 +73,8 @@ enum FullDuplexBroker {
     }
 
     /// This email's spoken summary and suggestion, prepared on the phone with the user's key.
-    static func prepareEmail(_ key: LiveEmailPresentation.Key, scope: ProfileRuntime.Scope?) async -> LiveEmailPresentation? {
+    static func prepareEmail(_ key: LiveEmailPresentation.Key, scope: ProfileRuntime.Scope?,
+                             correction: LiveEmailPreparationCache.Correction? = nil) async -> LiveEmailPresentation? {
         guard let scope, scope.containsMailbox(key.account) else {
             RealtimeLog.log("livePreparation: deferred — email profile connections unavailable or mismatched")
             return nil
@@ -86,7 +87,8 @@ enum FullDuplexBroker {
         func elapsedMs() -> Int { Int((ProcessInfo.processInfo.systemUptime - preparationUptime) * 1000) }
         RealtimeLog.log("preparation.request: id=\(preparationId) profile=\(scope.profileId) email=\(key.messageId) startedAt=\(preparationStarted.timeIntervalSince1970)")
         do {
-            var prepared = try await LocalEmailPresentation.prepare(key, scope: scope)
+            var prepared = try await LocalEmailPresentation.prepare(key, scope: scope, correction: correction?.text)
+            prepared.correctionRevision = correction?.revision
             func encode(_ value: some Encodable) -> String {
                 String(decoding: (try? JSONEncoder().encode(value)) ?? Data(), as: UTF8.self)
             }
@@ -100,7 +102,7 @@ enum FullDuplexBroker {
                 RealtimeLog.log("livePreparation: rejected mismatched email identity")
                 return nil
             }
-            RealtimeLog.log("livePreparation: email=\(key.messageId) category=\(prepared.category ?? "<none>") suggestion=\(prepared.suggestedQuestion ?? "<none>") summaryBytes=\(prepared.summary.utf8.count)")
+            RealtimeLog.log("livePreparation: email=\(key.messageId) summaryBytes=\(prepared.summary.utf8.count)")
             return prepared
         } catch {
             Container.shared.voiceEvidence().record("preparation.failure", [
@@ -110,14 +112,6 @@ enum FullDuplexBroker {
             RealtimeLog.log("preparation.failure: id=\(preparationId) elapsedMs=\(elapsedMs()) cancelled=\(Task.isCancelled) error=\(error)")
             return nil
         }
-    }
-
-    /// Whether the category's playbook changed. A lost report only means this email's category does not learn from it.
-    static func reportPlaybook(account: String, category: String,
-                               turns: [(role: String, text: String)], tools: [String]) async -> Bool {
-        let changed = await LocalEmailPresentation.reportPlaybook(account: account, category: category, turns: turns, tools: tools)
-        RealtimeLog.log("playbook: \(category) turns=\(turns.count) changed=\(changed)")
-        return changed
     }
 
     struct LiveConfiguration {
@@ -229,7 +223,7 @@ enum FullDuplexBroker {
         var request = LiveSessionSetup.Request()
         request.opening = opening
         request.onboardingRun = onboardingFlow.map {
-            ($0.mailModeChoice != nil, $0.resume == true, $0.config?.opening ?? "")
+            ($0.resume == true, $0.config?.opening ?? "")
         }
         request.dispatch = true
         request.shortcutText = shortcutText
@@ -400,6 +394,8 @@ enum FullDuplexBroker {
         var pendingDraft: PendingDraft? = nil
         var deferred: Bool = false
         var performedTool: String? = nil
+        var outcomeUnknown = false
+        var localDraftID: UUID? = nil
     }
 
     /// Run one client-executed write on this phone and return the text for the `function_call_output` item.
@@ -409,7 +405,10 @@ enum FullDuplexBroker {
     static func runTool(
         name: String, argumentsJSON: String,
         conversationId: String? = nil, deferArchive: Bool = false, deferDraft: Bool = false, deferSpam: Bool = false, deferTrash: Bool = false, deferSend: Bool = false, deferCalendar: Bool = false, deferLabel: Bool = false,
-        profileId: String? = ProfileRuntime.snapshot?.profileId
+        profileId: String? = ProfileRuntime.snapshot?.profileId, onboardingReply: Bool = false, mailSource: GmailManageTools.WriteSource? = nil,
+        mailJobID: UUID? = nil, mailCallID: String? = nil, userRequest: String? = nil,
+        replySource: LocalCompose.ReplySource? = nil, diagnostics: VoiceDiagnostics.Session? = nil,
+        calendarOrigin: DispatchJob.MailOrigin? = nil
     ) async -> ToolResult {
         // Notion's MCP, called from this phone with the profile's own grant.
         if NotionTools.names.contains(name) {
@@ -419,20 +418,22 @@ enum FullDuplexBroker {
             let deferred = (name == "archive_message" && deferArchive) || (name == "mark_spam" && deferSpam)
                 || (name == "trash_message" && deferTrash) || (name == "label_message" && deferLabel)
             return await LocalMailWrites.run(name: name, argumentsJSON: argumentsJSON, defer: deferred,
-                                             conversationId: conversationId)
+                                             conversationId: conversationId, source: mailSource)
         }
         // A send or forward defers only inside a call, where a failure has a conversation to be told in.
         let inCall = deferSend && !(conversationId ?? "").isEmpty
         if LocalCompose.names.contains(name) {
             return await LocalCompose.run(name: name, argumentsJSON: argumentsJSON,
-                                          defer: name == "create_draft" ? deferDraft : inCall, conversationId: conversationId)
+                                          defer: name == "create_draft" ? deferDraft : inCall, conversationId: conversationId,
+                                          onboardingReply: onboardingReply, parentJobID: mailJobID, callID: mailCallID, replySource: replySource, diagnostics: diagnostics)
         }
         if name == LocalForward.name {
-            return await LocalForward.run(argumentsJSON: argumentsJSON, defer: inCall, conversationId: conversationId)
+            return await LocalForward.run(argumentsJSON: argumentsJSON, defer: inCall, conversationId: conversationId,
+                                          userRequest: userRequest, parentJobID: mailJobID, callID: mailCallID)
         }
         if LocalCalendarWrites.names.contains(name) {
             return await LocalCalendarWrites.run(name: name, argumentsJSON: argumentsJSON, defer: deferCalendar,
-                                                 conversationId: conversationId)
+                conversationId: conversationId, callID: mailCallID, parentJobID: mailJobID, origin: calendarOrigin)
         }
         // Every github_ name goes here so one outside ALLOWED_TOOLS is refused there, not reported as unknown.
         if GitHubTools.isGitHubTool(name) {
@@ -457,6 +458,7 @@ enum FullDuplexBroker {
         var reportBack = true
         /// The job reached the local dispatch log, so a memo queue's work is done whatever it said.
         var recorded = true
+        var status: CommandRecord.CommandStatus? = nil
     }
 
     /// The mail and calendar writes a dispatched job may call, and the connectors the job's

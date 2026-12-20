@@ -33,15 +33,20 @@ enum LiveOpenAI {
 
     /// Creates the Live session from the `session` config `LivePrompt` built and returns
     /// OpenAI's SDP answer.
-    static func createSession(session: Data, sdp: String) async throws -> String {
+    static func createSession(session: Data, sdp: String, diagnostics: VoiceDiagnostics.Session? = nil) async throws -> String {
         let config = try JSONSerialization.jsonObject(with: session)
         let body = try JSONSerialization.data(withJSONObject: [
             "session": config, "transport": ["type": "webrtc", "sdp": sdp],
         ])
+        diagnostics?.record(.liveRequest, ["model": LivePrompt.speakerModel])
         let (data, response) = try await URLSession.shared.data(
             for: try post("live/sessions", body: body, timeout: 15))
         let status = (response as? HTTPURLResponse)?.statusCode ?? -1
         let result = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+        var fields = ["http_status": String(status)]
+        fields["request_id"] = (response as? HTTPURLResponse)?.value(forHTTPHeaderField: "x-request-id")
+        fields["provider_code"] = (result?["error"] as? [String: Any])?["code"] as? String
+        diagnostics?.record(.liveResponse, fields)
         guard (200..<300).contains(status), let answer = (result?["transport"] as? [String: Any])?["sdp"] as? String,
               (result?["session"] as? [String: Any])?["id"] is String else {
             let detail = String(decoding: data, as: UTF8.self).prefix(300)
@@ -54,7 +59,8 @@ enum LiveOpenAI {
     }
 
     /// One brain step: `LivePrompt`'s Responses config plus the bounded task the client brain sends.
-    static func respond(brain: Data, body: [String: Any]) async throws -> [String: Any] {
+    static func respond(brain: Data, body: [String: Any], diagnostics: VoiceDiagnostics.Session? = nil,
+                        onRequestSent: (() async -> Void)? = nil) async throws -> [String: Any] {
         guard var request = try JSONSerialization.jsonObject(with: brain) as? [String: Any] else {
             throw LiveBrainRequestError(status: 400, serverCode: "invalid_request")
         }
@@ -63,6 +69,13 @@ enum LiveOpenAI {
             request["tools"] = presentationTools(request["tools"] as? [[String: Any]] ?? [])
             request["instructions"] = (request["instructions"] as? String ?? "") + "\nThis request is presentation-only. The application already performed the action. Present its recorded outcome and current queue item; retrieve selected email bodies if needed. Never repeat a write, dispatch or queue advance. If the result says the application is presenting it, return no user-facing text."
         }
+        var tools = request["tools"] as? [[String: Any]] ?? []
+        tools.append(CalendarAvailabilityEvidence.definition)
+        tools.append(["type": "function", "name": "read_tool_result",
+            "description": "Read the next bounded page of a retained tool result. This reads local data and never reexecutes the original tool. Use the source_call_id and next_offset supplied by a partial result.",
+            "parameters": ["type": "object", "properties": ["source_call_id": ["type": "string"], "offset": ["type": "integer", "minimum": 0]],
+                "required": ["source_call_id", "offset"], "additionalProperties": false]])
+        request["tools"] = tools
         request["input"] = input
         request["store"] = false
         request["include"] = ["reasoning.encrypted_content"]
@@ -71,10 +84,23 @@ enum LiveOpenAI {
         request["prompt_cache_key"] = SHA256.hash(data: brain).prefix(16)
             .map { String(format: "%02x", $0) }.joined()
 
-        let started = Date()
-        let (data, response) = try await URLSession.shared.data(
-            for: try post("responses", body: JSONSerialization.data(withJSONObject: request), timeout: 45))
+        let started = ProcessInfo.processInfo.systemUptime
+        let requestID = body["requestId"] as? String ?? UUID().uuidString
+        let urlRequest = try post("responses", body: JSONSerialization.data(withJSONObject: request), timeout: 45)
+        await onRequestSent?()
+        diagnostics?.record(.brainRequest, ["request_id": requestID, "turn_id": body["turnID"] as? String ?? "unknown", "delegation_id": body["delegationId"] as? String ?? "unknown", "model": LivePrompt.brainModel,
+            "instructions_bytes": String(bytes(request["instructions"] ?? "")),
+            "tools_bytes": String(bytes(request["tools"] ?? [])), "input_bytes": String(bytes(input))])
+        var completed = false
+        defer {
+            if !completed { diagnostics?.record(.brainResponse, ["request_id": requestID, "outcome": Task.isCancelled ? "cancelled" : "failed",
+                "duration_ms": String(Int((ProcessInfo.processInfo.systemUptime - started) * 1000))]) }
+        }
+        let (data, response) = try await URLSession.shared.data(for: urlRequest)
         let status = (response as? HTTPURLResponse)?.statusCode ?? -1
+        let errorEnvelope = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+        diagnostics?.record(.brainResponse, ["request_id": requestID, "http_status": String(status),
+            "provider_code": (errorEnvelope?["error"] as? [String: Any])?["code"] as? String ?? "none"])
         guard (200..<300).contains(status), let result = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else {
             throw LiveBrainRequestError(status: status, serverCode: "brain_request_failed")
         }
@@ -83,7 +109,14 @@ enum LiveOpenAI {
         }
         let usage = result["usage"] as? [String: Any]
         let cached = (usage?["input_tokens_details"] as? [String: Any])?["cached_tokens"] as? Int
-        RealtimeLog.log("liveBrain: ms=\(Int(Date().timeIntervalSince(started) * 1000)) "
+        completed = true
+        var fields = ["request_id": requestID, "outcome": "success", "model": LivePrompt.brainModel,
+            "duration_ms": String(Int((ProcessInfo.processInfo.systemUptime - started) * 1000)),
+            "input_tokens": String(usage?["input_tokens"] as? Int ?? -1), "cached_tokens": String(cached ?? -1),
+            "output_tokens": String(usage?["output_tokens"] as? Int ?? -1)]
+        fields["provider_request_id"] = (response as? HTTPURLResponse)?.value(forHTTPHeaderField: "x-request-id")
+        diagnostics?.record(.brainResponse, fields)
+        RealtimeLog.log("liveBrain: ms=\(Int((ProcessInfo.processInfo.systemUptime - started) * 1000)) "
             + "inputTokens=\(usage?["input_tokens"] as? Int ?? -1) cachedTokens=\(cached ?? -1)")
         var answer: [String: Any] = ["output": output]
         answer["id"] = result["id"]
@@ -92,15 +125,39 @@ enum LiveOpenAI {
     }
 
     /// One round of a dispatched job: a complete Responses request, answered as the raw result.
-    static func responses(_ body: [String: Any], timeout: TimeInterval) async throws -> [String: Any] {
-        let (data, response) = try await URLSession.shared.data(
-            for: try post("responses", body: JSONSerialization.data(withJSONObject: body), timeout: timeout))
-        let status = (response as? HTTPURLResponse)?.statusCode ?? -1
-        guard (200..<300).contains(status), let result = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else {
-            RealtimeLog.log("dispatch: responses \(status) — \(String(decoding: data.prefix(200), as: UTF8.self))")
-            throw LiveBrainRequestError(status: status, serverCode: "dispatch_request_failed")
+    static func responses(_ body: [String: Any], timeout: TimeInterval, diagnostics: VoiceDiagnostics.Session? = nil, jobID: UUID? = nil) async throws -> [String: Any] {
+        let start = ProcessInfo.processInfo.systemUptime
+        let id = UUID().uuidString
+        var fields = ["request_id": id, "job_id": jobID?.uuidString ?? "unknown",
+            "model": body["model"] as? String ?? "unknown", "input_bytes": String(bytes(body["input"] ?? [])),
+            "tools_bytes": String(bytes(body["tools"] ?? [])), "instructions_bytes": String(bytes(body["instructions"] ?? ""))]
+        diagnostics?.record(.brainRequest, fields)
+        do {
+            let (data, response) = try await URLSession.shared.data(
+                for: try post("responses", body: JSONSerialization.data(withJSONObject: body), timeout: timeout))
+            let status = (response as? HTTPURLResponse)?.statusCode ?? -1
+            fields["http_status"] = String(status)
+            fields["provider_request_id"] = (response as? HTTPURLResponse)?.value(forHTTPHeaderField: "x-request-id")
+            let result = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+            fields["provider_code"] = (result?["error"] as? [String: Any])?["code"] as? String
+            guard (200..<300).contains(status), let result, result["status"] as? String == "completed" else {
+                throw LiveBrainRequestError(status: status, serverCode: "dispatch_request_failed")
+            }
+            let usage = result["usage"] as? [String: Any] ?? [:]
+            fields["input_tokens"] = String(usage["input_tokens"] as? Int ?? -1)
+            fields["output_tokens"] = String(usage["output_tokens"] as? Int ?? -1)
+            fields["cached_tokens"] = String((usage["input_tokens_details"] as? [String: Any])?["cached_tokens"] as? Int ?? -1)
+            fields["outcome"] = "success"
+            fields["duration_ms"] = String(Int((ProcessInfo.processInfo.systemUptime - start) * 1000))
+            diagnostics?.record(.brainResponse, fields)
+            return result
+        } catch {
+            fields.merge(VoiceDiagnostics.failure(error)) { _, new in new }
+            fields["outcome"] = "failed"
+            fields["duration_ms"] = String(Int((ProcessInfo.processInfo.systemUptime - start) * 1000))
+            diagnostics?.record(.brainResponse, fields)
+            throw error
         }
-        return result
     }
 
     /// Any other JSON endpoint on the user's key (`responses`, `decisions`), answered as the raw result.
@@ -189,7 +246,10 @@ enum LiveOpenAI {
             + "Never repeat an accepted action. For an older action's status, retrieve its authoritative record with search_context. "
             + "If a prepared chain summary is absent, retrieve selected messages before summarizing; do not summarize snippets alone.\n"
             + context]
-        if bytes([state] + task) > taskBytes { throw fail("brain_task_too_large") }
+        if bytes([state] + task) > taskBytes {
+            RealtimeLog.log("liveBrain: task limit exceeded stateBytes=\(bytes(state)) taskBytes=\(bytes(task)) items=\(task.count)")
+            throw fail("brain_task_too_large")
+        }
         var recent = history
         while !recent.isEmpty, bytes([state] + recent + task) > taskBytes { recent.removeFirst() }
         return [state] + recent + task

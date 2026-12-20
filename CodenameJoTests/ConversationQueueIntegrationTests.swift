@@ -28,6 +28,48 @@ final class ConversationQueueIntegrationTests: XCTestCase {
         super.tearDown()
     }
 
+    func testQueueInitializesColdTaskStoreOnMainActor() async throws {
+        let fixture = try StoreFixture()
+        let previousProfile = ProfileRuntime.snapshot
+        Container.shared.manager.push()
+        ProfileRuntime.install(nil)
+        defer {
+            Container.shared.dispatchJobs.reset()
+            Container.shared.backend.reset()
+            Container.shared.manager.pop()
+            ProfileRuntime.install(previousProfile)
+            fixture.close()
+        }
+        let backend = BackendService(restoringSession: false)
+        backend.userId = "test-user"
+        Container.shared.backend.register { backend }
+        let jobsURL = fixture.directory.appendingPathComponent("jobs.json")
+        let fallback = DispatchJobStore(url: jobsURL)
+        var initializations = 0
+        Container.shared.dispatchJobs.register {
+            // Report an assertion instead of crashing the host if resolution leaves the main actor.
+            guard Thread.isMainThread else {
+                XCTFail("The queue must resolve the task-store factory on the main actor")
+                return fallback
+            }
+            return MainActor.assumeIsolated {
+                initializations += 1
+                return DispatchJobStore(url: jobsURL)
+            }
+        }
+        try await fixture.seed([row("first", thread: "first", date: 20, sender: "Sender"),
+                                row("second", thread: "second", date: 10, sender: "Sender")],
+                               unread: ["first", "second"])
+        XCTAssertEqual(initializations, 0)
+        let queue = makeQueue()
+        let first = await queue.step(.init(scope: .unread), store: fixture.store)
+        XCTAssertEqual(try current(first.output)["id"] as? String, "first")
+        let second = await queue.step(.init(), store: fixture.store, dealtWith: false)
+        XCTAssertEqual(try current(second.output)["id"] as? String, "second")
+        XCTAssertEqual(initializations, 1, "Subsequent steps reuse the same initialized store")
+        await queue.end()
+    }
+
     private func topicTestBatch() -> [MailStore.Ingest] {
         (0..<10).map { index in
             let detail = GmailAPI.MessageDetail(id: "fresh-\(index)", threadId: "thread-\(index)",
@@ -37,6 +79,275 @@ final class ConversationQueueIntegrationTests: XCTestCase {
                                           .init(name: "Subject", value: "Update \(index)")]))
             return MailStore.Ingest(detail: detail, account: account)
         }
+    }
+
+    func testResumedPassCounterIncludesPrunedPrefixAndSurvivesResultAndArchive() async throws {
+        let fixture = try StoreFixture()
+        defer { fixture.close() }
+        UserDefaults.standard.set(false, forKey: ThreadQueue.storageKey)
+        let rows = (1...5).map { row("mail-\($0)", thread: "thread-\($0)", date: Int64(100 - $0), sender: "Sender") }
+        try await fixture.seed(rows, unread: Set(rows.map(\.id)))
+        try await saveSnapshot(rows.map(item), store: fixture.store, grouping: false, ordinalOffset: 9)
+        let queue = makeQueue()
+        let first = await queue.step(.init(scope: .unread), store: fixture.store)
+        let initialValue = await queue.progress
+        let initial = try XCTUnwrap(initialValue)
+        XCTAssertEqual(initial.position, 10)
+        XCTAssertEqual(initial.queued, 14)
+        await assertRenderedCounter(first.output, queue: queue, position: 10, total: 14)
+        let returned = LocalTriageQueue.Outcome(jobId: UUID(), task: "Research", text: "Done", ok: true,
+            expects: .answer, about: .init(account: account, id: "result", threadId: "result", from: "Sender", subject: "Result"))
+        let output = await queue.selectReturnedResult(returned, profileID: nil)
+        let returnedProgress = await queue.progress
+        XCTAssertEqual(returnedProgress?.position, 1)
+        XCTAssertEqual(returnedProgress?.queued, 1)
+        await assertRenderedCounter(try XCTUnwrap(output), queue: queue, position: nil, total: nil)
+        let resumed = await queue.step(.init(), store: fixture.store, dealtWith: false)
+        await assertRenderedCounter(resumed.output, queue: queue, position: 10, total: 14)
+        let effect = GmailWriteEffect(account: account, scope: "message", threadId: "thread-1", messageIds: ["mail-1"],
+            messageIdsComplete: true, operation: "modify", removeLabelIds: ["INBOX"])
+        _ = await queue.applyConfirmedEffects([effect], store: fixture.store)
+        let next = await queue.step(.init(), store: fixture.store, dealtWith: true)
+        let after = await queue.progress
+        XCTAssertEqual(after?.messageId, "mail-2")
+        XCTAssertGreaterThanOrEqual(after?.queued ?? 0, after?.position ?? 1)
+        await assertRenderedCounter(next.output, queue: queue, position: after?.position, total: after?.queued)
+        await queue.end()
+    }
+
+    private func assertRenderedCounter(_ output: String, queue: LocalTriageQueue, position: Int?, total: Int?,
+                                       file: StaticString = #filePath, line: UInt = #line) async {
+        #if targetEnvironment(macCatalyst)
+        let progress = await queue.progress
+        var tracker = FeedFocusTracker()
+        let model = DesktopWorkspaceModel()
+        model.inSession = true
+        model.focus = tracker.applyTriage(output: output, progress: progress)
+        model.sessionFeed = DesktopSessionFeed(mail: await queue.desktopSnapshot())
+        let state = model.renderedState
+        XCTAssertFalse(state.transitioning, file: file, line: line)
+        XCTAssertEqual(state.position, position, file: file, line: line)
+        XCTAssertEqual(state.total, total, file: file, line: line)
+        if let position = state.position, let total = state.total {
+            XCTAssertGreaterThanOrEqual(position, 1, file: file, line: line)
+            XCTAssertLessThanOrEqual(position, total, file: file, line: line)
+        }
+        #endif
+    }
+
+    func testAnnotatedYesThroughAdapterConsumesOneOfferAndPresentsFirstQueueItem() async throws {
+        let fixture = try StoreFixture()
+        defer { fixture.close() }
+        let rows = [row("first", thread: "first", date: 20, sender: "Fixture"),
+                    row("second", thread: "second", date: 10, sender: "Fixture")]
+        try await fixture.seed(rows, unread: Set(rows.map(\.id)))
+        let queue = makeQueue()
+        let client = FullDuplexVoiceClient(localTriage: queue)
+        client.sequentialFeed = true
+        var focus: FeedFocus?
+        client.onFeedFocus = { focus = $0 }
+        var offer: PendingFeedOffer? = PendingFeedOffer()
+        var advances = 0
+        var tasks: [Task<Void, Never>] = []
+        var original = ""
+        let adapter = LiveSessionAdapter(wire: { _ in }, emit: { event in
+            guard case .liveInputFinished(let text) = event else { return }
+            original = text
+            guard FullDuplexVoiceClient.resolveFeedOffer(&offer, transcript: text, kind: "inbox", diagnostics: nil) == .accepted else { return }
+            advances += 1
+            tasks.append(Task {
+                let step = await queue.step(.init(), store: fixture.store)
+                let progress = await queue.progress
+                let standing = await queue.standing
+                client.applyStep(step.output, progress: progress, standing: standing, served: [], dial: client.dialGeneration)
+            })
+        })
+        func input(_ text: String, start: Double) throws {
+            adapter.receive(try JSONSerialization.data(withJSONObject: ["type": "session.input_transcript.delta",
+                "delta": text, "start_ms": start, "end_ms": start + 100]))
+        }
+        try input(" [inhale ]", start: 0)
+        try input("Yes", start: 100)
+        try await Task.sleep(for: .seconds(1.1))
+        for task in tasks { await task.value }
+        XCTAssertEqual(original, " [inhale ]Yes", "Routing must preserve the original transcript")
+        XCTAssertEqual(advances, 1)
+        if case .email(let mail) = focus { XCTAssertEqual(mail.messageId, "first") }
+        else { XCTFail("First email was not projected") }
+        try input("Yes", start: 2_000)
+        try await Task.sleep(for: .seconds(1.1))
+        XCTAssertEqual(advances, 1)
+        adapter.close()
+        await queue.end()
+    }
+
+    func testReturnedResultSelectionArchivesItsOriginThenResumesHeldInboxWithoutSkipping() async throws {
+        let fixture = try StoreFixture()
+        defer { fixture.close() }
+        let rows = [row("A", thread: "A", date: 20, sender: "Same sender"),
+                    row("B", thread: "B", date: 10, sender: "Same sender")]
+        try await fixture.seed(rows, unread: ["A", "B"])
+        let queue = makeQueue()
+        _ = await queue.step(.init(scope: .unread), store: fixture.store)
+        let result = LocalTriageQueue.Outcome(jobId: UUID(), task: "Research R", text: "Research returned",
+            ok: true, expects: .answer, about: .init(account: account, id: "R", threadId: "R", from: "Same sender", subject: "Same subject"))
+        let output = await queue.selectReturnedResult(result, profileID: nil)
+        let selected = try XCTUnwrap(output)
+        XCTAssertEqual(LiveEmailPresentation.Key.selection(selected)?.messageId, "R")
+        XCTAssertNil(LiveEmailPresentation.Key.step(selected), "A selected result must not trigger a fresh email introduction")
+        #if targetEnvironment(macCatalyst)
+        let snapshot = await queue.desktopSnapshot()
+        XCTAssertEqual(snapshot.currentID, "R")
+        XCTAssertEqual(snapshot.items.prefix(3).map(\.id), ["R", "A", "B"])
+        #endif
+        let standingOnResult = await queue.standingOn(messageId: "R", account: account)
+        let standingOnHeld = await queue.standingOn(messageId: "A", account: account)
+        XCTAssertTrue(standingOnResult)
+        XCTAssertFalse(standingOnHeld, "The suspended inbox item is not the conversational selection")
+        let wrong = GmailWriteEffect(account: "other@example.test", scope: "message", threadId: "R",
+            messageIds: ["R"], messageIdsComplete: true, operation: "modify", removeLabelIds: ["INBOX"])
+        let wrongResult = await queue.applyConfirmedEffects([wrong], store: fixture.store)
+        XCTAssertNil(wrongResult)
+        let effect = GmailWriteEffect(account: account, scope: "message", threadId: "R",
+            messageIds: ["R"], messageIdsComplete: true, operation: "modify", removeLabelIds: ["INBOX"])
+        let finished = await queue.applyConfirmedEffects([effect], store: fixture.store)
+        XCTAssertEqual(finished, "R")
+        let resumed = await queue.step(.init(), store: fixture.store)
+        XCTAssertEqual(try current(resumed.output)["id"] as? String, "A")
+        let duplicate = await queue.applyConfirmedEffects([effect], store: fixture.store)
+        XCTAssertNil(duplicate)
+        let next = await queue.step(.init(), store: fixture.store)
+        XCTAssertEqual(try current(next.output)["id"] as? String, "B")
+        await queue.end()
+    }
+
+    func testAutomaticReturnedResultReceiptMatchesDisplayedOriginThenReleasesHeldAdvance() async throws {
+        let fixture = try StoreFixture()
+        defer { fixture.close() }
+        try await fixture.seed([row("A", thread: "A", date: 20, sender: "Same sender"),
+                                row("B", thread: "B", date: 10, sender: "Same sender")], unread: ["A", "B"])
+        let queue = makeQueue()
+        _ = await queue.step(.init(scope: .unread), store: fixture.store)
+        let result = LocalTriageQueue.Outcome(jobId: UUID(), task: "Research R", text: "Returned",
+            ok: true, expects: .answer, about: .init(account: account, id: "R", threadId: "R", from: "Same sender", subject: "Same subject"))
+        _ = await queue.hold(result)
+        let presentation = await queue.step(.init(direction: "next"), store: fixture.store, dealtWith: false)
+        XCTAssertEqual(LiveEmailPresentation.Key.selection(presentation.output)?.messageId, "R")
+        XCTAssertNil(LiveEmailPresentation.Key.step(presentation.output), "A returned result is presented as a receipt")
+        let displayed = await queue.currentId
+        XCTAssertEqual(displayed, "R")
+        let receipt = GmailWriteEffect(account: account, scope: "message", threadId: "R",
+            messageIds: ["R"], messageIdsComplete: true, operation: "modify", removeLabelIds: ["INBOX"])
+        let finished = await queue.applyConfirmedEffects([receipt], store: fixture.store)
+        XCTAssertEqual(finished, displayed, "Receipt must match the displayed compare-and-step token")
+        let resumed = await queue.step(.init(), store: fixture.store, dealtWith: true)
+        XCTAssertEqual(try current(resumed.output)["id"] as? String, "B")
+        let ledger = await queue.dealtWith
+        XCTAssertFalse(ledger.contains(LocalTriageQueue.messageKey(account: account, id: "A")),
+            "Completing research must preserve the suspended read-only step's disposition")
+        await queue.end()
+    }
+
+    func testReturnedResultAfterQueueEndIsSelectableAndReturnsToNoSelection() async throws {
+        let fixture = try StoreFixture()
+        defer { fixture.close() }
+        let queue = makeQueue()
+        await queue.end()
+        let result = LocalTriageQueue.Outcome(jobId: UUID(), task: "Unresolved research", text: "Could not verify",
+            ok: false, expects: .answer, about: .init(account: account, id: "R", threadId: "R", from: "Sender", subject: "Subject"))
+        let invalid = await queue.selectReturnedResult(result, profileID: "different-profile")
+        XCTAssertNil(invalid)
+        let selected = await queue.selectReturnedResult(result, profileID: nil)
+        XCTAssertNotNil(selected)
+        #if targetEnvironment(macCatalyst)
+        let snapshot = await queue.desktopSnapshot()
+        XCTAssertEqual(snapshot.currentID, "R")
+        XCTAssertEqual(snapshot.status, .ready)
+        #endif
+        let resolution = await queue.resolveActionOutcome(id: "R", threadId: nil, as: "label_message")
+        XCTAssertEqual(resolution?.cursorId, "R")
+        let resumed = await queue.step(.init(), store: fixture.store, dealtWith: false)
+        XCTAssertEqual(try object(resumed.output)["done"] as? Bool, true)
+        let id = await queue.currentId
+        XCTAssertNil(id)
+        await queue.end()
+    }
+
+    func testSelectingResultForCurrentItemAdvancesOnlyThatItem() async throws {
+        let fixture = try StoreFixture()
+        defer { fixture.close() }
+        try await fixture.seed([row("A", thread: "A", date: 20, sender: "Same sender"),
+                                row("B", thread: "B", date: 10, sender: "Same sender")], unread: ["A", "B"])
+        let queue = makeQueue()
+        _ = await queue.step(.init(scope: .unread), store: fixture.store)
+        let result = LocalTriageQueue.Outcome(jobId: UUID(), task: "Research", text: "Returned",
+            ok: true, expects: .answer, about: .init(account: account, id: "A", threadId: "A", from: "Same sender", subject: "Same subject"))
+        _ = await queue.selectReturnedResult(result, profileID: nil)
+        let effect = GmailWriteEffect(account: account, scope: "message", threadId: "A",
+            messageIds: ["A"], messageIdsComplete: true, operation: "modify", removeLabelIds: ["INBOX"])
+        _ = await queue.applyConfirmedEffects([effect], store: fixture.store)
+        let next = await queue.step(.init(), store: fixture.store)
+        XCTAssertEqual(try current(next.output)["id"] as? String, "B")
+        await queue.end()
+    }
+
+    func testRunwayRefillsBelowTwelveWithoutMovingCurrentOrDuplicatingRows() async throws {
+        let fixture = try StoreFixture()
+        defer { fixture.close() }
+        UserDefaults.standard.set(false, forKey: ThreadQueue.storageKey)
+        let messages = (0..<40).map { row("runway-\($0)", thread: "thread-\($0)", date: Int64(40 - $0) * 1000, sender: "Sender") }
+        try await fixture.seed(messages, unread: Set(messages.map(\.id)))
+        let queue = makeQueue()
+        _ = await queue.step(.init(restart: true, scope: .unread), store: fixture.store)
+        let next = await queue.step(.init(), store: fixture.store, dealtWith: false)
+        let pinned = try current(next.output)["id"] as? String
+        await queue.awaitRunway()
+        let progress = await queue.progress
+        XCTAssertGreaterThanOrEqual(progress?.remaining ?? 0, 12)
+        XCTAssertEqual(progress?.messageId, pinned)
+        #if targetEnvironment(macCatalyst)
+        let prepared = await queue.desktopPreparedItems()
+        XCTAssertEqual(prepared.first?.id, pinned)
+        XCTAssertEqual(Set(prepared.map(\.id)).count, prepared.count)
+        #endif
+        await queue.end()
+    }
+
+    func testOffPageArchiveSurvivesStaleCacheAndDoesNotRetireAnotherAccount() async throws {
+        let fixture = try StoreFixture()
+        defer { fixture.close() }
+        UserDefaults.standard.set(false, forKey: ThreadQueue.storageKey)
+        let messages = (0..<40).map { row("offpage-\($0)", thread: "thread-\($0)", date: Int64(40 - $0) * 1000, sender: "Same sender") }
+        try await fixture.seed(messages, unread: Set(messages.map(\.id)))
+        let queue = makeQueue()
+        _ = await queue.step(.init(scope: .unread), store: fixture.store)
+        let effect = GmailWriteEffect(account: account, scope: "message", threadId: "thread-35",
+            messageIds: ["offpage-35"], messageIdsComplete: true, operation: "modify", removeLabelIds: ["INBOX"])
+        let finished = await queue.applyConfirmedEffects([effect], store: fixture.store)
+        XCTAssertNil(finished, "A receipt for a future item must not finish the current item")
+        let ledger = await queue.dealtWith
+        XCTAssertTrue(ledger.contains(LocalTriageQueue.messageKey(account: account, id: "offpage-35")))
+        XCTAssertFalse(ledger.contains(LocalTriageQueue.messageKey(account: "other@example.test", id: "offpage-35")))
+        // A refresh that began before the write can return its old Inbox membership.
+        try await fixture.database.write { db in
+            try MailStore.Label(user_id: "test-user", messageId: "offpage-35", account: self.account,
+                label: "INBOX").insert(db)
+        }
+        var presented = Set<String>()
+        for _ in 0..<38 {
+            let next = await queue.step(.init(), store: fixture.store, dealtWith: true)
+            if let mail = try object(next.output)["item"] as? [String: Any], let id = mail["id"] as? String {
+                XCTAssertNotEqual(id, "offpage-35")
+                XCTAssertTrue(presented.insert(id).inserted, "Handled messages must not reappear")
+            }
+        }
+        XCTAssertTrue(presented.contains("offpage-36"), "The queue must reach work after the archived item")
+        let restore = GmailWriteEffect(account: account, scope: "message", threadId: "thread-35",
+            messageIds: ["offpage-35"], messageIdsComplete: true, operation: "modify", addLabelIds: ["INBOX"])
+        _ = await queue.applyConfirmedEffects([restore], store: fixture.store)
+        let restored = await queue.dealtWith
+        XCTAssertFalse(restored.contains(LocalTriageQueue.messageKey(account: account, id: "offpage-35")))
+        await queue.end()
     }
 
     func testBackgroundPreparationAddsClassifiedArrivalsBehindNonemptyCurrent() async throws {
@@ -400,11 +711,13 @@ final class ConversationQueueIntegrationTests: XCTestCase {
         }
         await fulfillment(of: [refilled], timeout: 5)
         let prefetched = await queue.progress
-        XCTAssertEqual(prefetched?.queued, 24)
+        XCTAssertGreaterThanOrEqual(prefetched?.queued ?? 0, 24)
         for index in 9...36 {
             let next = await queue.step(.init(), store: fixture.store, dealtWith: true)
             XCTAssertEqual(try current(next.output)["id"] as? String, "mail-\(index)")
             XCTAssertEqual(try object(next.output)["position"] as? Int, index)
+            let progress = await queue.progress
+            await assertRenderedCounter(next.output, queue: queue, position: progress?.position, total: progress?.queued)
         }
         await queue.end()
     }
@@ -875,6 +1188,22 @@ final class ConversationQueueIntegrationTests: XCTestCase {
         await queue.end()
     }
 
+    func testQueueCanInitializeAnUnresolvedTaskStore() async throws {
+        let fixture = try StoreFixture()
+        defer { fixture.close() }
+        let path = fixture.directory.appendingPathComponent("tasks.json")
+        Container.shared.dispatchJobs.register {
+            MainActor.assumeIsolated { DispatchJobStore(url: path) }
+        }
+        defer { Container.shared.dispatchJobs.reset() }
+        let rows = [row("first", thread: "first", date: 20, sender: "Fixture")]
+        try await fixture.seed(rows, unread: ["first"])
+        let queue = makeQueue()
+        let step = await queue.step(.init(scope: .unread), store: fixture.store)
+        XCTAssertEqual(try current(step.output)["id"] as? String, "first")
+        await queue.end()
+    }
+
     /// An `all` snapshot does not survive banded unread mail arriving behind it.
     ///
     /// **This blocked every device attempt one evening.** A walk that crosses into `all`
@@ -1049,7 +1378,8 @@ final class ConversationQueueIntegrationTests: XCTestCase {
             forceOnboardingFeedLesson: false, sequentialFeed: false,
             calendarFeedDue: false, localCalendar: false)
         let opening = await queue.step(.init(scope: .important), store: fixture.store)
-        XCTAssertEqual(try current(opening.output)["id"] as? String, "second")
+        let first = await emailAfterOverview(opening.output, queue: queue, store: fixture.store)
+        XCTAssertEqual(try current(first)["id"] as? String, "second")
         await queue.end()
     }
 
@@ -1549,6 +1879,39 @@ final class ConversationQueueIntegrationTests: XCTestCase {
         let result = await queue.step(.init(scope: .unread), store: fixture.store)
         XCTAssertEqual(try current(result.output)["id"] as? String, "next")
         await queue.end()
+    }
+
+    func testPublishedWorkerArchiveReleasesOnlyOriginalCursorWithoutAnotherProviderRead() async throws {
+        for moved in [false, true] {
+            let fixture = try StoreFixture()
+            let rows = [row("source", thread: "source", date: 30, sender: "First"),
+                        row("next", thread: "next", date: 20, sender: "Second")]
+            try await fixture.seed(rows, unread: Set(rows.map(\.id)))
+            let queue = makeQueue(live: true)
+            _ = await queue.step(.init(scope: .unread), store: fixture.store)
+            let captured = await queue.dispatchReconciliation(account: account)
+            let context = try XCTUnwrap(captured)
+            if moved { _ = await queue.step(.init(), store: fixture.store, dealtWith: false) }
+            let effect = GmailWriteEffect(account: account, scope: "thread", threadId: "source",
+                messageIds: ["source"], messageIdsComplete: true, operation: "modify", removeLabelIds: ["INBOX"])
+            _ = await queue.applyConfirmedEffects([effect], store: fixture.store)
+            let finished = await queue.reconcileDispatch(context, store: fixture.store, archivedThreads: { _, _ in [] })
+            XCTAssertEqual(finished, moved ? nil : "source")
+            #if targetEnvironment(macCatalyst)
+            let visible = await queue.desktopPreparedItems()
+            XCTAssertEqual(visible.map(\.id), ["next"])
+            #endif
+            if !moved { _ = await queue.step(.init(), store: fixture.store, dealtWith: true) }
+            _ = await queue.applyConfirmedEffects([effect], store: fixture.store)
+            let duplicate = await queue.reconcileDispatch(context, store: fixture.store, archivedThreads: { _, _ in [] })
+            XCTAssertNil(duplicate)
+            let current = await queue.currentId
+            XCTAssertEqual(current, "next")
+            await queue.end()
+            let ended = await queue.reconcileDispatch(context, store: fixture.store, archivedThreads: { _, _ in [] })
+            XCTAssertNil(ended)
+            fixture.close()
+        }
     }
 
     func testRealtimePendingArchiveDiscardsCheckpoint() async throws {
@@ -2226,11 +2589,11 @@ final class ConversationQueueIntegrationTests: XCTestCase {
     private func saveSnapshot(_ items: [LocalTriageQueue.Item], store: MailStore, grouping: Bool? = true,
                               handled: [String] = [], scope: String = "unread",
                               scopePlan: [String] = [],
-                              mailbox: String? = nil, position: Int = 1, band: String? = nil) async throws {
+                              mailbox: String? = nil, position: Int = 1, band: String? = nil, ordinalOffset: Int = 0) async throws {
         let mailbox = mailbox ?? account
         let encoded = try JSONSerialization.jsonObject(with: JSONEncoder().encode(items))
         var value: [String: Any] = [
-            "items": encoded, "accounts": [mailbox], "position": position, "more": false,
+            "items": encoded, "accounts": [mailbox], "position": position, "more": false, "ordinalOffset": ordinalOffset,
             "total": items.count, "mailboxUnreadAtStart": items.count, "scope": scope,
             "scopeUnsaid": false,
             "scopePlan": scopePlan, "adopted": false, "completed": false,
@@ -2366,8 +2729,10 @@ final class ConversationQueueIntegrationTests: XCTestCase {
 
         let closing = await queue.step(.init(), store: fixture.store, dealtWith: true)
         XCTAssertEqual(try object(closing.output)["done"] as? Bool, true)
-        XCTAssertTrue(try XCTUnwrap(object(closing.output)["note"] as? String).contains("inbox clear"),
-                      "the close still arrives, on the turn after")
+        let closingNote = try XCTUnwrap(object(closing.output)["note"] as? String)
+        XCTAssertTrue(closingNote.contains("their unread"))
+        XCTAssertTrue(closingNote.contains("NOT say their inbox is clear"),
+                      "finishing an unread pass cannot prove Inbox is empty")
         await queue.end()
     }
 
@@ -2399,7 +2764,8 @@ final class ConversationQueueIntegrationTests: XCTestCase {
         let queue = makeQueue()
 
         let opening = await queue.step(.init(), store: fixture.store)
-        XCTAssertEqual(try current(opening.output)["id"] as? String, "important")
+        let first = await emailAfterOverview(opening.output, queue: queue, store: fixture.store)
+        XCTAssertEqual(try current(first)["id"] as? String, "important")
         let crossed = await queue.step(.init(), store: fixture.store)
         XCTAssertEqual(try current(crossed.output)["id"] as? String, "unread")
         let back = await queue.step(.init(direction: "back"), store: fixture.store)
@@ -2447,7 +2813,8 @@ final class ConversationQueueIntegrationTests: XCTestCase {
                                scopePlan: ["important", "unread", "all"], band: "high")
         let queue = makeQueue()
 
-        _ = await queue.step(.init(), store: fixture.store)
+        let opening = await queue.step(.init(), store: fixture.store)
+        _ = await emailAfterOverview(opening.output, queue: queue, store: fixture.store)
         let crossed = await queue.step(.init(), store: fixture.store)
         XCTAssertEqual(try current(crossed.output)["id"] as? String, "unread")
         let back = await queue.step(.init(direction: "back"), store: fixture.store)
@@ -2478,12 +2845,42 @@ final class ConversationQueueIntegrationTests: XCTestCase {
         let queue = makeQueue()
 
         let opening = await queue.step(.init(scope: .important), store: fixture.store)
+#if targetEnvironment(macCatalyst)
+        let overviewPayload = try XCTUnwrap(try object(opening.output)["overview"] as? [String: Any])
+        let ranked = try XCTUnwrap(overviewPayload["entries"] as? [[String: Any]])
+        let overview = try XCTUnwrap(FeedOverview(payload: overviewPayload))
+        XCTAssertNil(try object(opening.output)["item"])
+        XCTAssertEqual(FullDuplexVoiceClient.stepScript(opening.output), overview.speech)
+        XCTAssertFalse(overview.speech.contains("First up"))
+        let before = await queue.desktopSnapshot()
+        XCTAssertNil(before.currentID)
+        XCTAssertEqual(before.overview, overview)
+        let referent = await queue.standingOnAbout
+        let jsonReferent = await queue.standingOnJSON
+        let selected = await queue.standingOn(messageId: "newest", account: account)
+        let selectedThread = await queue.standingOn(threadId: "t1", account: account)
+        XCTAssertNil(referent)
+        XCTAssertNil(jsonReferent)
+        XCTAssertFalse(selected)
+        XCTAssertFalse(selectedThread)
+        let back = await queue.step(.init(direction: "back"), store: fixture.store)
+        XCTAssertEqual(back.output, opening.output, "Back cannot step behind the opening overview")
+        let first = await queue.step(.init(scope: .important), store: fixture.store)
+        XCTAssertEqual(try current(first.output)["id"] as? String, "newest",
+                       "Asking to begin the same scope must not skip email one")
+        let after = await queue.desktopSnapshot()
+        XCTAssertNil(after.overview)
+        XCTAssertEqual(after.currentID, "newest")
+        let stillUnread = await fixture.store.unreadPage(before: nil, limit: 12, account: account)
+        XCTAssertTrue(stillUnread.contains { $0.id == "newest" }, "Leaving an overview must not mark email one read")
+#else
         let ranked = try XCTUnwrap(try object(opening.output)["ranked"] as? [[String: Any]])
+        XCTAssertNotNil(try object(opening.output)["rankedIsForSaying"])
+        XCTAssertEqual(try current(opening.output)["id"] as? String, "newest")
+#endif
         XCTAssertEqual(ranked.compactMap { $0["subject"] as? String },
                        ["Subject newest", "Subject middle", "Subject oldest"],
                        "read mail from the week is in the list, in the order it will be walked")
-        XCTAssertNotNil(try object(opening.output)["rankedIsForSaying"])
-        XCTAssertEqual(try current(opening.output)["id"] as? String, "newest")
 
         let second = await queue.step(.init(), store: fixture.store)
         XCTAssertEqual(try current(second.output)["id"] as? String, "middle")
@@ -2507,8 +2904,14 @@ final class ConversationQueueIntegrationTests: XCTestCase {
         let queue = makeQueue()
 
         let opening = await queue.openingStep(store: fixture.store)
+#if targetEnvironment(macCatalyst)
+        XCTAssertNotNil(try object(opening.output)["overview"])
+        let first = await queue.step(.init(), store: fixture.store)
+        XCTAssertEqual(try current(first.output)["id"] as? String, "invite")
+#else
         XCTAssertEqual(try current(opening.output)["id"] as? String, "invite")
         XCTAssertNotNil(try object(opening.output)["ranked"], "the week opens with its list")
+#endif
         await queue.end()
     }
 
@@ -2531,8 +2934,14 @@ final class ConversationQueueIntegrationTests: XCTestCase {
         let queue = makeQueue()
 
         let opening = await queue.openingStep(store: fixture.store)
+#if targetEnvironment(macCatalyst)
+        XCTAssertNotNil(try object(opening.output)["overview"])
+        let first = await queue.step(.init(), store: fixture.store)
+        XCTAssertEqual(try current(first.output)["id"] as? String, "arrived")
+#else
         XCTAssertEqual(try current(opening.output)["id"] as? String, "arrived")
         XCTAssertNotNil(try object(opening.output)["ranked"], "the week opens with its list")
+#endif
         await queue.end()
     }
 
@@ -2596,12 +3005,48 @@ final class ConversationQueueIntegrationTests: XCTestCase {
         let queue = makeQueue()
 
         let opening = await queue.step(.init(), store: fixture.store)
+#if targetEnvironment(macCatalyst)
+        let overview = try XCTUnwrap(try object(opening.output)["overview"] as? [String: Any])
+        let ranked = try XCTUnwrap(overview["entries"] as? [[String: Any]])
+        let first = await queue.step(.init(), store: fixture.store)
+        XCTAssertEqual(try current(first.output)["id"] as? String, "urgent")
+#else
         XCTAssertEqual(try current(opening.output)["id"] as? String, "urgent",
                        "the opening item is the week's most important, not the newest")
         let ranked = try XCTUnwrap(try object(opening.output)["ranked"] as? [[String: Any]])
+#endif
         XCTAssertEqual(ranked.count, 2, "the list is the week; older unread waits for the next stage")
         await queue.end()
     }
+
+    private func emailAfterOverview(_ output: String, queue: LocalTriageQueue, store: MailStore) async -> String {
+        guard (try? object(output)["overview"]) != nil else { return output }
+        return await queue.step(.init(), store: store).output
+    }
+
+#if targetEnvironment(macCatalyst)
+    func testStoppingOnOverviewKeepsFirstEmailUnreadAndResumable() async throws {
+        let fixture = try StoreFixture()
+        defer { fixture.close() }
+        let now = Int64(Date().timeIntervalSince1970 * 1000)
+        let first = row("first", thread: "t1", date: now, sender: "Priya")
+        try await fixture.seed([first], unread: ["first"])
+        await fixture.store.applyBands(["first": ("high", "Needs a reply", 8)], account: account)
+        let queue = makeQueue()
+        let opening = await queue.step(.init(scope: .important), store: fixture.store)
+        XCTAssertNotNil(try object(opening.output)["overview"])
+        _ = await queue.step(.init(direction: "back", stop: true), store: fixture.store)
+        let stopped = await queue.desktopSnapshot()
+        XCTAssertNil(stopped.overview)
+        XCTAssertNil(stopped.currentID)
+        let unread = await fixture.store.unreadPage(before: nil, limit: 12, account: account)
+        XCTAssertEqual(unread.map(\.id), ["first"])
+        let reopened = await queue.step(.init(scope: .important), store: fixture.store)
+        let resumed = await emailAfterOverview(reopened.output, queue: queue, store: fixture.store)
+        XCTAssertEqual(try current(resumed)["id"] as? String, "first")
+        await queue.end()
+    }
+#endif
 
     private struct StoreFixture {
         let directory: URL

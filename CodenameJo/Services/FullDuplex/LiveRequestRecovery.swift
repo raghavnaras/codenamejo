@@ -1,6 +1,62 @@
 import Foundation
 
 enum LiveRequestRecovery {
+    static func feedbackAfterArchive(_ text: String) -> String? {
+        let pattern = #"(?is)^\s*(?:(?:great|okay|ok|thanks|thank you|yeah)[\s,.!]+)*(?:(?:you can|can you|could you|would you|please|go ahead and)\s+)?archive\s+(?:it|this(?: email| message)?|that(?: email| message)?)(?:\s*[.;!]\s*|\s*,?\s+(?:and(?: then)?|then)\s+)(.+)$"#
+        guard let regex = try? NSRegularExpression(pattern: pattern),
+              let match = regex.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)),
+              let range = Range(match.range(at: 1), in: text) else { return nil }
+        let feedback = String(text[range])
+        guard VoiceFeedbackText.request(feedback) != nil else { return nil }
+        return feedback
+    }
+
+    static func isFeedback(_ text: String) -> Bool {
+        let words = Set(FullDuplexVoiceClient.normalize(text).split(separator: " "))
+        return words.contains("feedback") || (words.contains("report") && words.contains("bug"))
+    }
+
+    static func requiresQueueAction(_ text: String) -> Bool {
+        if LiveFastAction.parse(text) == .next { return true }
+        let normalized = FullDuplexVoiceClient.normalize(text)
+        var tokens = normalized.split(separator: " ").map(String.init)
+        let words = Set(tokens)
+        guard !isFeedback(text), words.isDisjoint(with: ["command", "commands", "no", "not"]),
+              !["don t", "do not", "never", "already", "did you"].contains(where: normalized.contains) else { return false }
+        while let first = tokens.first, questionFillers.contains(first) || ["please", "just"].contains(first) {
+            tokens.removeFirst()
+        }
+        let requests = ["can you", "could you", "would you", "i want you to", "you can", "go ahead and", "let s"]
+        if let prefix = requests.map({ $0.split(separator: " ").map(String.init) }).first(where: { tokens.starts(with: $0) }) {
+            tokens.removeFirst(prefix.count)
+        }
+        while let first = tokens.first, ["please", "just"].contains(first) { tokens.removeFirst() }
+        let verbs: Set<String> = ["archive", "delete", "trash", "spam", "skip", "next", "unsubscribe", "label", "snooze"]
+        return tokens.first.map(verbs.contains) == true || tokens.starts(with: ["go", "to", "next"])
+            || tokens.starts(with: ["move", "on"])
+            || tokens.starts(with: ["get", "this", "out", "of", "my", "inbox"])
+            || tokens.starts(with: ["get", "it", "out", "of", "my", "inbox"])
+    }
+
+    static func refersToCurrentMessage(_ text: String) -> Bool {
+        let words = Set(FullDuplexVoiceClient.normalize(text).split(separator: " "))
+        return !words.isDisjoint(with: ["this", "it", "that", "yes", "yeah", "yep"])
+    }
+
+    static func isCorrection(_ text: String) -> Bool {
+        var words = FullDuplexVoiceClient.normalize(text).split(separator: " ").map(String.init)
+        while let first = words.first, first != "no", questionFillers.contains(first) { words.removeFirst() }
+        return words.first == "no" || words.first == "not" || words.starts(with: ["don", "t"])
+            || words.starts(with: ["do", "not"]) || words.first == "keep"
+    }
+    /// A caption pause cannot turn the verb completing a negation/reminder into authorization.
+    static func hasUnfinishedAuthorizationPrefix(_ text: String) -> Bool {
+        let words = FullDuplexVoiceClient.normalize(text).split(separator: " ").map(String.init)
+        if [["don", "t"], ["dont"], ["do", "not"], ["never"], ["remind", "me", "to"]].contains(words) { return true }
+        let verbs: Set<String> = ["archive", "delete", "trash", "send", "reply", "skip", "read", "label", "spam"]
+        return words.first == "if" && !words.contains(where: verbs.contains)
+    }
+
     enum Decision: String { case noAction = "no_action", clarification }
 
     struct Output {
@@ -43,11 +99,41 @@ enum LiveRequestRecovery {
 
     static func isBackchannel(_ text: String) -> Bool {
         let words = text.lowercased().split(whereSeparator: { !$0.isLetter }).joined(separator: " ")
-        return words.isEmpty || ["mm", "mm hmm", "mhm", "hmm", "uh", "um"].contains(words)
+        return words.isEmpty || isNonverbal(text) || ["mm", "mm hmm", "mmhmm", "mhm", "hmm", "uh", "um",
+            "thanks", "thank you", "chuckle", "chuckles", "laughs", "laughter"].contains(words)
+    }
+
+    private static let nonverbalWords: Set<String> = ["sniff", "sniffs", "sniffing", "sigh", "sighs", "sighing",
+        "breath", "breaths", "breathing", "inhale", "inhales", "inhaling", "exhale", "exhales", "exhaling",
+        "cough", "coughs", "coughing", "sneeze", "sneezes", "sneezing", "throat", "clearing",
+        "chuckle", "chuckles", "laugh", "laughs", "laughing", "laughter", "um", "uh", "hmm", "mm"]
+
+    static func isNonverbal(_ text: String) -> Bool {
+        let words = text.lowercased().components(separatedBy: CharacterSet.alphanumerics.inverted).filter { !$0.isEmpty }
+        return !words.isEmpty && words.allSatisfy(nonverbalWords.contains)
+    }
+
+    static func incompleteAction(_ text: String) -> Bool {
+        var words = SpokenAnswerText.words(text).filter { !nonverbalWords.contains($0) }
+        while let first = words.first, ["please", "okay", "ok", "yeah", "just"].contains(first) { words.removeFirst() }
+        for prefix in [["can", "you"], ["could", "you"], ["you", "can"], ["go", "ahead", "and"]] where words.starts(with: prefix) {
+            words.removeFirst(prefix.count)
+        }
+        guard let first = words.first, ["forward", "send", "reply", "respond", "draft", "email", "create", "book"].contains(first) else { return false }
+        return words.dropFirst().allSatisfy { ["a", "an", "the", "to", "for", "with", "and", "back"].contains($0) }
+    }
+
+    static func dispatchRefusal(_ text: String) -> String? {
+        if isBackchannel(text) { return "non_request" }
+        if incompleteAction(text) || hasUnfinishedAuthorizationPrefix(text) { return "incomplete_request" }
+        if ["yes", "yeah", "yep", "okay", "ok", "go ahead", "do it", "continue", "proceed"]
+            .contains(SpokenAnswerText.words(text).joined(separator: " ")) { return "continuation_requires_existing_task" }
+        return nil
     }
 
     /// A question that names no mail action. Live answers it itself, so assessing it again repeats the answer.
     static func isQuestion(_ text: String) -> Bool {
+        guard LiveFastAction.parse(text) != .next else { return false }
         let words = text.lowercased().split(whereSeparator: { !$0.isLetter }).map(String.init)
         guard !words.contains(where: actionWords.contains),
               let first = words.firstIndex(where: { !questionFillers.contains($0) }) else { return false }
@@ -63,12 +149,13 @@ enum LiveRequestRecovery {
 
     private static let questionFillers: Set<String> = [
         "uh", "um", "er", "ah", "oh", "okay", "ok", "mkay", "so", "and", "but", "yeah", "yes", "yep",
-        "well", "hmm", "mm", "alright", "hey", "wait", "actually",
+        "well", "hmm", "mm", "alright", "hey", "wait", "actually", "no",
     ]
     private static let questionOpeners: Set<String> = [
         "where", "when", "who", "whom", "whose", "which",
         "is", "are", "was", "were", "does", "any", "anything",
     ]
+
     private static let actionWords: Set<String> = [
         "archive", "skip", "next", "reply", "respond", "forward", "send", "delete", "trash", "spam",
         "unsubscribe", "label", "snooze", "accept", "decline", "draft", "mark", "move", "file",
@@ -88,8 +175,7 @@ enum LiveRequestRecovery {
         acknowledge an action. If no tool is needed, return ONLY a JSON object with request_id \
         "\(id)", disposition "no_action" or "clarification", and message containing a short \
         user-facing answer or clarification (empty for filler). When asked to present the email, \
-        use its supplied bodySummary and include its suggestedQuestion in the same message. \
-        Do not replace a supplied suggestedQuestion with a generic action question. \
+        use its supplied bodySummary and ask what the user would like to do with it. \
         Use clarification for incomplete \
         or ambiguous requests. The voice should speak only message, never the JSON metadata, \
         and should stay silent for an empty message. This instruction applies only to this request.

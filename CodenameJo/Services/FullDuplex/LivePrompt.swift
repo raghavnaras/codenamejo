@@ -3,7 +3,7 @@ import Foundation
 /// The Live speaker and brain prompts, assembled on the phone from the bundled `prompts/` text
 /// and the per-user facts `LiveSessionSetup` decides.
 enum LivePrompt {
-    static let speakerModel = "gpt-live-1"
+    static let speakerModel = "gpt-live-1.1"
     static let brainModel = "gpt-5.6-luna"
     static let voice = "marin"
 
@@ -16,7 +16,8 @@ enum LivePrompt {
     struct Text {
         let root: URL
         static var bundled: Text {
-            Text(root: Bundle.main.bundleURL.appendingPathComponent("prompts", isDirectory: true))
+            Text(root: (Bundle.main.resourceURL ?? Bundle.main.bundleURL)
+                .appendingPathComponent("prompts", isDirectory: true))
         }
 
         func callAsFunction(_ name: String, _ values: [String: String] = [:]) throws -> String {
@@ -45,7 +46,7 @@ enum LivePrompt {
         var triageScope: String?
         var calendar = false
         var dispatch = false, emailLinkDispatch = false, endSession = false
-        var onboardingMailMode = false, mailModeSwitching = false
+        var mailModeSwitching = false
         var drafting: [String] = [], sending: [String] = []
         var googleNeedsReauth: [String] = [], googleUnreachable: [String] = []
         var notionNeedsReauth: [String] = []
@@ -83,7 +84,7 @@ enum LivePrompt {
             triageScope = json["triageScope"] as? String
             calendar = flag("calendar")
             dispatch = flag("dispatch"); emailLinkDispatch = flag("emailLinkDispatch"); endSession = flag("endSession")
-            onboardingMailMode = flag("onboardingMailMode"); mailModeSwitching = flag("mailModeSwitching")
+            mailModeSwitching = flag("mailModeSwitching")
             drafting = list("drafting"); sending = list("sending")
             googleNeedsReauth = list("googleNeedsReauth"); googleUnreachable = list("googleUnreachable")
             notionNeedsReauth = list("notionNeedsReauth")
@@ -127,6 +128,7 @@ enum LivePrompt {
 
     static func speakerInstructions(fastActions: Bool, toolNames: Set<String>, text: Text = .bundled) throws -> String {
         var out = try text("speaker")
+        out += "\nEmail introductions use only the application's supplied exact line. Never improvise a later recap from remembered conversation. Delegate explicit recaps, paraphrases, factual follow-ups and comparisons so the client reads the selected source. A backchannel such as hmm does not ask for a recap. Keep each sender, mailbox and proposal separate; preserve who is asked to act."
         if fastActions { out += try "\n" + text("fast-actions") }
         let abilities = (toolNames.contains("read_texts") ? ["check unread SMS/iMessage texts"] : [])
             + (toolNames.contains("send_text") ? ["send SMS/iMessage texts"] : [])
@@ -189,10 +191,9 @@ enum LivePrompt {
         if f.dispatch { s += try addendum("dispatch") }
         if f.dispatch && f.emailLinkDispatch { s += try addendum("email-link-dispatch") }
         if f.endSession { s += try addendum("end-session") }
-        if f.onboardingMailMode { s += try "\n" + text("notes/onboarding-mail-mode") + "\n" }
         if f.mailModeSwitching {
             s += try addendum("mail-mode") + "\n"
-        } else if !f.onboardingMailMode {
+        } else {
             s += try "\n" + text("notes/mail-preferences", [
                 "drafting": f.drafting.isEmpty ? "none" : f.drafting.joined(separator: ", "),
                 "sending": f.sending.isEmpty ? "none" : f.sending.joined(separator: ", "),

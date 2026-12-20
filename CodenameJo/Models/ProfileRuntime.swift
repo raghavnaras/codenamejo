@@ -11,8 +11,8 @@ enum ProfileRuntime {
         /// Whether a profile switch is offered here; `WorkspaceProfileStore` sets it.
         var canSwitch = false
         var mailHeadersOnly: Bool? = nil
-        var suggestedActions: Bool? = nil
         var membershipRevision: Int? = nil
+        var feedSections: [FeedSection]? = nil
 
         func containsMailbox(_ account: String) -> Bool {
             emails?.contains { $0.caseInsensitiveCompare(account) == .orderedSame } == true
@@ -26,16 +26,8 @@ enum ProfileRuntime {
     /// (connections not fetched yet) filters nothing; an empty profile filters everything.
     static func allowedMailAccounts(_ accounts: [String]) -> [String] {
         guard let emails = snapshot?.emails else { return accounts }
-        return accounts.filter { emails.contains($0.lowercased()) }
-    }
-}
-
-/// A profile override wins over the account’s `user.suggested_actions` default, which is on.
-enum SuggestedActions {
-    static let storageKey = "suggestedActions"
-    static let accountDefaultKey = "suggestedActions.accountDefault"
-    static var accountDefault: Bool { (UserDefaults.standard.object(forKey: accountDefaultKey) as? Bool) ?? true }
-    static var isEnabled: Bool {
-        (UserDefaults.standard.object(forKey: storageKey) as? Bool) ?? accountDefault
+        return emails.compactMap { email in
+            accounts.first { $0.caseInsensitiveCompare(email) == .orderedSame }
+        }
     }
 }

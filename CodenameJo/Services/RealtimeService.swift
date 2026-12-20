@@ -6,11 +6,14 @@ import os
 
 // MARK: - Logging
 
-/// Lightweight console logger for the realtime connection flow. Prints to
-/// stdout (visible in the Xcode console) with a grep-able prefix.
+/// Private debug messages in the system log; content-free session diagnostics use VoiceDiagnostics.
 enum RealtimeLog {
+    private static let logger = Logger(subsystem: "com.kiloforge.jo.desktop", category: "realtime")
     static func log(_ message: String) {
+        logger.debug("\(message, privacy: .private)")
+        #if DEBUG
         print("🎙️[Realtime] \(message)")
+        #endif
     }
 }
 
@@ -120,8 +123,13 @@ class RealtimeService: ObservableObject {
     // files, and `SpokenCommand` still reads the finals to hang up. Nothing
     // reads the words as they arrive.
     @Published var responseText: String = "" {
-        didSet { syncLiveActivity() }
+        didSet {
+            if responseText.isEmpty { responseItemID = nil; responseTurnID = nil }
+            syncLiveActivity()
+        }
     }
+    var responseItemID: String?
+    var responseTurnID: String?
     /// The answer on screen belongs to a question that has already been superseded.
     ///
     /// Set when the user starts speaking, cleared by the next reply's first delta. It
@@ -161,8 +169,9 @@ class RealtimeService: ObservableObject {
     /// that produced no measurement — an echo, or a reply cut off before it made a
     /// sound — cannot inherit the previous turn's number.
     @Published private(set) var lastTurnLatency: TurnLatency?
-    /// Live backend responses since the last stored row; they finish after the acknowledgement, so they land on the receipt.
-    private var pendingBrainSteps: [CommandRecord.BrainStep] = []
+    private var turnTelemetry = TurnTelemetry()
+    private var telemetrySessionStarted: Date?
+    var telemetryNow: () -> Date = Date.init
 
     /// The turn that just finished — one immutable value, every field belonging to
     /// the same exchange.
@@ -371,7 +380,98 @@ class RealtimeService: ObservableObject {
     private var localVoice: LocalVoiceCall?
     /// Which brain the local call is on, published so the screen can say which mode this is.
     @Published private(set) var localVoiceEngine: LocalVoiceBrain.Engine?
+    @Published var voiceNotice: String?
+    private var diagnostics: VoiceDiagnostics.Session?
+    var renderedWorkspace: RenderedFeedState?
+    private var renderRevision = 0
+    private var recentFeedbackContext: RecentFeedbackContext?
+    var renderedRevision: Int { renderRevision }
+
+    func actionDiagnostics(conversationID: UUID?) -> VoiceDiagnostics.Session? {
+        isConversing && conversationID == activeConversationId ? diagnostics : nil
+    }
+
+    func selectReturnedResult(_ id: UUID) async -> String? {
+        guard isConversing, let client = fullDuplex else { return "Start a Live session to work on this email." }
+        return await client.selectReturnedResult(id)
+    }
+
+    func parkAcceptedTask(_ id: UUID) async {
+        guard isConversing, let client = fullDuplex else { return }
+        _ = await client.parkAcceptedTask(id)
+        answerIsStale = !responseText.isEmpty
+    }
+
+    #if targetEnvironment(macCatalyst)
+    func setNarrationMode(_ mode: WorkSessionMode) { fullDuplex?.setNarrationMode(mode) }
+
+    func beginDesktopInteraction() {
+        fullDuplex?.beginDesktopInteraction()
+        answerIsStale = !responseText.isEmpty
+    }
+
+    func advanceDesktopFeed(_ context: FeedActionContext) async -> String? {
+        guard let client = fullDuplex else { return "The feed session ended. Select an item from the refreshed feed." }
+        let error = await client.advanceDesktopFeed(context)
+        if error == nil { answerIsStale = !responseText.isEmpty }
+        return error
+    }
+
+    func selectFeedItem(_ row: DesktopFeedRow) async -> String? {
+        guard isConversing, let client = fullDuplex else { return "Start a Live session to work on this item." }
+        let error = await client.selectFeedItem(row)
+        if error == nil { answerIsStale = !responseText.isEmpty }
+        return error
+    }
+    #endif
+
+    func performFeedAction(_ action: LiveFastAction, context: FeedActionContext) -> String? {
+        guard isConversing, let client = fullDuplex else { return "Start a Live feed session to use these actions." }
+        return client.performFeedAction(action, context: context)
+    }
+
+    var feedActionBlockReason: String? { fullDuplex?.feedActionBlockReason }
+
+    func recordCommandPanel(open: Bool) {
+        diagnostics?.record(.turnTransition, ["transition": open ? "commands_panel_opened" : "commands_panel_closed",
+            "turn_id": fullDuplex?.historyTurnID.uuidString ?? "none",
+            "input_turn": String(fullDuplex?.liveUserTurn ?? 0)])
+    }
+
+    func recordRenderedWorkspace(_ state: RenderedFeedState) {
+        guard state.conversationID == activeConversationId, state.profileID == ProfileRuntime.snapshot?.profileId,
+              state != renderedWorkspace else { return }
+        renderedWorkspace = state
+        renderRevision += 1
+        guard isConversing, let diagnostics else { return }
+        diagnostics.record(.workspaceRendered, state.diagnosticFields(session: diagnostics, revision: renderRevision))
+        recentFeedbackContext = .init(context: FeedbackContext(sessionID: diagnostics.id,
+            conversationID: activeConversationId, profileID: state.profileID,
+            renderRevision: renderRevision, turnID: responseTurnID), userID: diagnostics.userID, observedAt: Date())
+    }
     var isLocalVoice: Bool { localVoiceEngine != nil }
+
+    var feedbackContext: FeedbackContext {
+        let state: String
+        switch sessionState {
+        case .disconnected: state = "disconnected"
+        case .connecting: state = "connecting"
+        case .ready: state = "ready"
+        case .listening: state = "listening"
+        case .processing: state = "processing"
+        case .responding: state = "responding"
+        case .error: state = "error"
+        }
+        if !isConversing, var recent = recentFeedbackContext?.afterSession(
+            userID: backend.userId, profileID: ProfileRuntime.snapshot?.profileId) {
+            recent.engine = "idle"; recent.state = state
+            return recent
+        }
+        return FeedbackContext(sessionID: isConversing ? diagnostics?.id : nil,
+            conversationID: activeConversationId, profileID: ProfileRuntime.snapshot?.profileId,
+            engine: isConversing ? (localVoiceEngine.map { "local_\($0.rawValue)" } ?? "live") : "idle",
+            state: state, renderRevision: renderRevision, turnID: responseTurnID)
+    }
 
     func installProfileDossier(_ dossier: ProfileDossierContext?, profileId: String) {
         guard ProfileRuntime.snapshot?.profileId == profileId else { return }
@@ -440,9 +540,11 @@ class RealtimeService: ObservableObject {
         endBackgroundSession(reason: "session disconnected", endingCall: true)
         fullDuplex?.stop()
         fullDuplex = nil
-        turnFailure = nil
         metering.levels = AudioLevels()
         commandStartTime = nil
+        turnTelemetry = TurnTelemetry()
+        telemetrySessionStarted = nil
+        lastTurnLatency = nil
         isMuted = false
         clearMuteSettling()
         turnSteps = []
@@ -468,13 +570,6 @@ class RealtimeService: ObservableObject {
     /// `VoiceMetering` for what that cost the Mute button. `let`, so the reference
     /// never changes and observing the service never means observing these.
     let metering = VoiceMetering()
-
-    /// A single turn failed while the call stayed up — a rate limit, a refusal.
-    ///
-    /// Separate from `sessionState = .error`, which ends the session: this is
-    /// recoverable and usually clears within seconds, and dropping a working call
-    /// over it would be a far worse answer than a line of text.
-    @Published var turnFailure: String?
 
     /// `activeFullDuplex` and `handsFreeSetting` stood here. Both existed to answer
     /// "which of the two clients is this session", which is no longer a question
@@ -536,42 +631,30 @@ class RealtimeService: ObservableObject {
             // which is also what makes `CommandView` file the turn in History.
             self.sessionState = state
         }
-        client.onUserTranscript = { [weak self] text, isFinal in
-            guard let self else { return }
+        client.onUserTranscript = { [weak self, weak client] text, isFinal in
+            guard let self, let client, self.fullDuplex === client, self.isConversing else { return }
             if !text.isEmpty, self.feedFocus?.isSettled == true {
                 self.fullDuplex?.dismissSettledFeedFocus()
             }
-            // Any new words mean the user has moved on; whatever failed is history.
-            self.turnFailure = nil
             // Timed from the first word rather than the last, and definitely not
             // from the completed transcript — transcription lands after the user
             // has stopped talking, so timing from there would report every turn as
             // faster than it was.
-            if self.commandStartTime == nil { self.commandStartTime = Date() }
+            self.turnTelemetry.begin(client.historyTurnID, at: self.telemetryNow())
+            self.commandStartTime = self.turnTelemetry.entries[client.historyTurnID]?.started
             if !text.isEmpty { self.lastCommandText = text }
         }
-        client.onAssistantTranscript = { [weak self] text, isFinal in
-            // `stopWithEndCue` keeps the audio session alive briefly for the falling
-            // tone. Ignore any transcript frame already in flight during that window;
-            // otherwise End clears the answer and a late delta draws it again.
+        client.onAssistantTranscript = { [weak self, weak client] text, _ in
             guard let self, self.isConversing else { return }
+            self.responseItemID = client?.currentAssistantItem
+            self.responseTurnID = client?.currentAssistantTurnID
             self.responseText = SpokenAddress.written(text)
-            // The reply that replaces the stale one has arrived, so it is no longer
-            // stale — done on every delta rather than on a "response started" event
-            // because this is the first thing that puts *new* words on screen.
             self.answerIsStale = false
-            // A tool call ends a Realtime response without ending the turn, so
-            // "final" here means the model has actually stopped — the client
-            // withholds it while a continuation is in flight.
-            if isFinal { self.finalizeTurn() }
         }
-        client.onUserTurnCommitted = { [weak self] in
-            // The step chips describe *one* wait and are cleared when the next one
-            // starts — the same contract as the turn-based path's `onUtteranceSent`.
-            // Without this they persisted across turns, so a turn that ran no tools
-            // at all still showed "search email ids ✓ / batch read email ✓" from
-            // two questions ago, which reads as work that never happened.
-            self?.turnSteps = []
+        bindLiveHistory(client)
+        client.onResetRequested = { [weak self, weak client] in
+            guard let self, let client, self.fullDuplex === client else { return }
+            self.resetLiveConversation()
         }
         // The model asked to hang up and has finished saying goodbye.
         //
@@ -664,6 +747,8 @@ class RealtimeService: ObservableObject {
             // built from and neither this nor `onBargeIn` touches it.
             self.answerIsStale = true
             self.turnSteps = []
+            self.commandStartTime = nil
+            self.lastTurnLatency = nil
         }
         // **There was an `onUserSpeechOnset` here and it has gone with the line it
         // served.** It fired off the capture tap's energy — earlier than Apple's
@@ -675,24 +760,23 @@ class RealtimeService: ObservableObject {
         client.onMicLive = { [weak self] in
             self?.micIsLive = true
         }
-        client.onTurnLatency = { [weak self] latency in
-            self?.lastTurnLatency = latency
+        client.onTurnLatency = { [weak self, weak client] id, latency in
+            guard let self, let client, self.fullDuplex === client, self.isConversing else { return }
+            self.turnTelemetry.record(latency, for: id)
+            if id == client.historyTurnID { self.lastTurnLatency = latency }
         }
         client.onBrainStep = { [weak self] step in
-            self?.pendingBrainSteps.append(step)
+            guard let self, self.isConversing, let id = step.turnID.flatMap(UUID.init(uuidString:)),
+                  let started = self.telemetrySessionStarted,
+                  step.requestStartedAt.map({ $0 >= started }) == true else { return }
+            self.turnTelemetry.record(step, for: id)
+            if let entry = self.turnTelemetry.entries[id],
+               let updated = self.turnHistory.telemetry(entry, id: id, at: self.telemetryNow()) {
+                self.lastCompletedTurn = updated
+            }
         }
         client.onLevels = { [weak self] levels in
             self?.metering.levels = levels
-        }
-        client.onTurnFailed = { [weak self] message in
-            guard let self else { return }
-            // The call is fine; this one turn produced nothing. Say so and go back
-            // to listening, rather than leaving the orb spinning on "Thinking…"
-            // over a response that will never speak.
-            self.turnFailure = message
-            self.turnSteps = []
-            // The first time a mid-call failure has left the device. `voice_dial_failed`
-            // cannot cover this: it is gated on the call not yet having connected.
         }
         client.onDispatchStarted = { [weak self] jobId, task in
             self?.addLiveDispatch(id: jobId, task: task)
@@ -709,6 +793,7 @@ class RealtimeService: ObservableObject {
             // late reads as an unrelated animation.
             self?.finishLiveDispatch(jobId)
         }
+        client.onRecoverableNotice = { [weak self] message in self?.voiceNotice = message }
         client.onError = { [weak self] message in
             guard let self else { return }
             RealtimeLog.log("fullduplex: onError \(message)")
@@ -773,8 +858,15 @@ class RealtimeService: ObservableObject {
     /// call it belongs to rather than on whichever ran first.
     private func failStep(_ tool: String) {
         guard let index = turnSteps.lastIndex(where: { $0.tool == tool && !$0.failed })
-        else { return }
+        else {
+            var step = TurnStep(tool: tool)
+            step.failed = true
+            step.endedAt = Date()
+            turnSteps.append(step)
+            return
+        }
         turnSteps[index].failed = true
+        turnSteps[index].endedAt = Date()
     }
 
     /// How long after the last queue step the user is still considered mid-queue.
@@ -1379,6 +1471,15 @@ class RealtimeService: ObservableObject {
     ) {
         guard let client = fullDuplex, !isConversing else { return }
         activeConversationId = conversationId
+        turnTelemetry = TurnTelemetry()
+        telemetrySessionStarted = telemetryNow()
+        commandStartTime = nil
+        lastTurnLatency = nil
+        lastCommandText = ""
+        diagnostics = Container.shared.voiceDiagnostics().begin(conversationID: conversationId,
+            engine: LocalVoiceSettings.allLocal ? "on_device" : "live", userID: Container.shared.backend().userId)
+        client.diagnostics = diagnostics
+        voiceNotice = nil
         isConversing = true
         isMuted = false
         clearMuteSettling()
@@ -1412,7 +1513,7 @@ class RealtimeService: ObservableObject {
                 try await client.start(announcingConnect: announcingConnect, opening: opening)
                 // Ended during the handshake, and the consequence if it isn't
                 // caught is a call nobody is in, holding the microphone open.
-                guard let self, self.isConversing else {
+                guard let self, self.isConversing, self.fullDuplex === client else {
                     RealtimeLog.log("fullduplex: ended before it connected — closing the call")
                     client.stop()
                     return
@@ -1432,21 +1533,40 @@ class RealtimeService: ObservableObject {
                         + "on the next connect, not this one")
                 }
             } catch {
+                guard let self, self.fullDuplex === client, self.isConversing else { return }
                 RealtimeLog.log("fullduplex: start failed \(error.localizedDescription)")
-                if let self, self.isConversing, let engine = self.localVoiceEngine(after: error.localizedDescription) {
+                if !(error is LivePrompt.MissingText), let engine = self.localVoiceEngine(after: error.localizedDescription) {
                     self.beginLocalVoice(engine: engine, reason: "dial failed: \(error.localizedDescription)")
                     return
                 }
-                self?.isConversing = false
-                self?.clearFeedFocus()
+                self.isConversing = false
+                self.clearFeedFocus()
                 // Without this a dial that never connected leaves notes unsendable for
                 // the rest of the launch, with nothing on screen to say why. Drains as
                 // well as resumes, which is free when the dial failed for want of a
                 // network: `drain()` returns at its own `isOnline` guard.
-                self?.resumeMemoQueue()
-                self?.sessionState = .error(error.localizedDescription)
+                self.resumeMemoQueue()
+                self.sessionState = .error(error.localizedDescription)
+                self.diagnostics?.record(.sessionEnded, ["reason": "live_start_failed"])
             }
         }
+    }
+
+    /// Replace the stuck client without waiting for its tools or starting a new History conversation.
+    private func resetLiveConversation() {
+        guard isConversing, localVoice == nil, let id = activeConversationId else { return }
+        RealtimeLog.log("conversation: spoken reset — replacing the live session")
+        fullDuplex?.stop()
+        fullDuplex = nil
+        isConversing = false
+        commandStartTime = nil
+        turnTelemetry = TurnTelemetry()
+        telemetrySessionStarted = nil
+        lastCommandText = ""
+        clearCard()
+        connectFullDuplex()
+        fullDuplex?.resetAcknowledgementPending = true
+        startConversation(in: id, announcingConnect: false, opening: .none)
     }
 
     /// - Parameter reason: what to file the conversation's row under. Defaults to the
@@ -1465,6 +1585,9 @@ class RealtimeService: ObservableObject {
         // transport, and whichever reason lands first is the one kept — so recording the
         // user's intent here is what stops a hang-up being filed as a transport failure
         // it actually caused.
+        fullDuplex?.checkpointHistory()
+        fullDuplex?.emitFinalTranscript(responseCompleted: false)
+        if let client = fullDuplex { client.onHistoryInterrupted?(client.historyTurnID) }
         finishConversation(reason: reason)
         // Pause the durable queue on the same action that ends the call, not on the
         // next dial. The latter is too late: a queued continuation can advance and
@@ -1482,6 +1605,8 @@ class RealtimeService: ObservableObject {
         // three callers of `stop()` must not move.
         fullDuplex?.stopWithEndCue()
         stopLocalVoice()
+        voiceNotice = nil
+        diagnostics?.record(.sessionEnded, ["reason": reason])
         isConversing = false
         // See `clearCard()`: this path does not reach `disconnect()`, so without it the
         // next dial opens on the last call's card.
@@ -1660,7 +1785,11 @@ class RealtimeService: ObservableObject {
     /// Optional rather than a sentinel because `nil` is the state the callers have to
     /// handle anyway: no conversation means no queue to refresh and no thread to file
     /// against, and both of those are answers, not edge cases.
-    @Published private(set) var activeConversationId: UUID?
+    @Published private(set) var activeConversationId: UUID? {
+        didSet {
+            if let activeConversationId, activeConversationId != oldValue { recentFeedbackContext = nil }
+        }
+    }
 
     /// Set only by History's Resume action. A leftover active id after a failed call is
     /// conversation identity, not evidence that the user asked to continue it.
@@ -1835,7 +1964,10 @@ class RealtimeService: ObservableObject {
             conversation: \(Int(backgroundSeconds))s off-screen, \(Int(lockedSeconds))s locked, \
             surface \(backgroundSurface ?? "none — on screen throughout"), carplay \(sawCarPlay)
             """)
-        pendingBrainSteps = []
+        commandStartTime = nil
+        lastTurnLatency = nil
+        turnTelemetry = TurnTelemetry()
+        telemetrySessionStarted = nil
         backgroundSeconds = 0
         backgroundSurface = nil
         lockedSeconds = 0
@@ -1862,96 +1994,106 @@ class RealtimeService: ObservableObject {
 
     // MARK: - Turn finalize
 
-    /// - Parameter interrupted: the user cut this reply off. Only the *stored*
-    ///   copy is marked — `responseText` is what the screen is showing, and
-    ///   stamping that would put the marker in front of the user.
-    private func finalizeTurn(interrupted: Bool = false) {
+    private var turnHistory = TurnHistory()
+
+    func bindLiveHistory(_ client: FullDuplexVoiceClient) {
+        client.onToolRefused = { [weak self] origin, attempt in
+            guard let self else { return }
+            self.lastCompletedTurn = self.turnHistory.refused(origin, attempt: attempt, conversationID: self.activeConversationId)
+        }
+        client.onFeedbackSettled = { [weak self] ids, feedbackID, status in
+            guard let self else { return }
+            for record in self.turnHistory.feedbackSettled(ids: ids, feedbackID: feedbackID, status: status) {
+                self.lastCompletedTurn = record
+            }
+        }
+        client.onHistoryInterrupted = { [weak self] id in
+            guard let self else { return }
+            self.turnTelemetry.end(id, at: self.telemetryNow())
+            self.commandStartTime = nil
+            self.lastTurnLatency = nil
+            if let record = self.turnHistory.cancelUnanswered(id: id) { self.lastCompletedTurn = record }
+            if let entry = self.turnTelemetry.entries[id], let record = self.turnHistory.telemetry(entry, id: id, at: self.telemetryNow()) {
+                self.lastCompletedTurn = record
+            }
+        }
+        client.onTurnFailed = { [weak self, weak client] _ in
+            guard let self, let client else { return }
+            self.lastCompletedTurn = self.turnHistory.fail(id: client.historyTurnID, text: client.historyUserText,
+                conversationID: self.activeConversationId, steps: self.turnSteps)
+        }
+        client.onHistoryCheckpoint = { [weak self] id, text in
+            self?.checkpointLiveTurn(id: id, text: text)
+        }
+        client.onHistoryReply = { [weak self, weak client] reply in
+            guard let self, let client else { return }
+            let origin = reply.origin
+            if origin.id == client.historyTurnID, !origin.background {
+                self.finalizeTurn(id: origin.id, command: origin.userText, response: reply.text)
+                return
+            }
+            self.lastCompletedTurn = self.turnHistory.reply(reply, conversationID: self.activeConversationId,
+                                                          status: client.historyJobOutcomes[origin.id])
+            if let entry = self.turnTelemetry.entries[origin.id],
+               let record = self.turnHistory.telemetry(entry, id: origin.id, at: self.telemetryNow()) {
+                self.lastCompletedTurn = record
+            }
+        }
+    }
+
+    private func checkpointLiveTurn(id: UUID, text: String) {
+        if !text.isEmpty { turnTelemetry.begin(id, at: telemetryNow()) }
+        if let record = turnHistory.checkpoint(id: id, text: text, conversationID: activeConversationId, steps: turnSteps) {
+            lastCompletedTurn = record
+        }
+    }
+
+    /// Interruption marks the stored record without changing the response currently on screen.
+    private func finalizeTurn(interrupted: Bool = false, id: UUID? = nil,
+                              command: String? = nil, response: String? = nil) {
+        let id = id ?? fullDuplex?.historyTurnID ?? UUID()
+        let lastCommandText = command ?? self.lastCommandText
+        let responseText = response.map(SpokenAddress.written) ?? self.responseText
+        let status = interrupted ? CommandRecord.CommandStatus.cancelled
+            : fullDuplex?.historyJobOutcomes[id] ?? CommandRecord.outcome(steps: turnSteps, interrupted: false)
         lastResponseText = interrupted
             ? responseText + CommandRecord.interruptedMarker
             : responseText
         // Close anything still open first: an interrupted turn leaves a running
         // step behind, and a step with no end reads as a tool that never returned.
+        let recordedSteps = turnSteps
         closeOpenSteps()
-        lastTurnSteps = turnSteps.map { step in
-            CommandRecord.ToolStep(
-                tool: step.tool,
-                // 0 is the "we don't know" the hosted-MCP path reports, not a
-                // measurement — see `CommandRecord.ToolStep.milliseconds`.
-                milliseconds: step.serverMilliseconds.flatMap { $0 > 0 ? $0 : nil }
-            )
-        }
-        lastServiceName = Self.inferService(from: lastCommandText)
-        let duration = commandStartTime.map { Date().timeIntervalSince($0) } ?? 0
+        lastTurnSteps = recordedSteps.map(CommandRecord.ToolStep.init)
+        lastServiceName = CommandRecord.inferService(from: lastCommandText)
+        if localVoice == nil, turnTelemetry.entries[id]?.started == nil, lastCommandText.isEmpty,
+           let started = telemetrySessionStarted { turnTelemetry.begin(id, at: started) }
+        if localVoice == nil { turnTelemetry.finish(id, reply: lastResponseText, at: telemetryNow()) }
+        let telemetry = turnTelemetry.entries[id]
+        let duration = localVoice == nil ? telemetry?.duration(at: telemetryNow()) ?? 0
+            : commandStartTime.map { max(0, telemetryNow().timeIntervalSince($0)) } ?? 0
         lastDuration = duration
         // Read and cleared together with the rest of the turn's fields, for the
         // reason `lastCompletedTurn` exists at all: a value left standing outlives
         // the exchange it belongs to and gets filed against the next one.
-        let latency = lastTurnLatency
+        let latency = localVoice == nil ? telemetry?.latency : lastTurnLatency
         lastTurnLatency = nil
         commandStartTime = nil
 
-        // A turn with nothing said back isn't a turn worth filing — the old save
-        // guarded on this too, and it is the one place that can still decline.
-        guard !lastResponseText.isEmpty else { return }
-        let brainSteps = pendingBrainSteps
-        pendingBrainSteps = []
-        lastCompletedTurn = CommandRecord(
-            commandText: lastCommandText.isEmpty ? "Voice command" : lastCommandText,
+        guard !lastResponseText.isEmpty || !lastCommandText.isEmpty else { return }
+        let brainSteps = telemetry?.brainSteps ?? []
+        let record = CommandRecord(
+            id: id, commandText: lastCommandText.isEmpty ? "Voice command" : lastCommandText,
             responseText: lastResponseText,
             serviceName: lastServiceName,
             serviceIcon: CommandRecord.icon(for: lastServiceName),
-            status: .success,
+            status: status,
             durationSeconds: duration,
             conversationId: activeConversationId,
             toolSteps: lastTurnSteps.isEmpty ? nil : lastTurnSteps,
             latency: latency,
             brainSteps: brainSteps.isEmpty ? nil : brainSteps
         )
-    }
-
-    // MARK: - Service inference
-
-    /// Which service a turn gets filed under in History.
-    ///
-    /// **Only the services the assistant can actually reach.** It used to guess
-    /// between eleven, five of which have never been connectable — "what are my
-    /// open issues" filed as Linear, "post that" as Typefully, "which file" as
-    /// Drive — and every one of those labels became a filter chip on the History
-    /// screen offering to narrow a list by a service that does not exist here.
-    /// Adding a service to this ladder is only correct once there is a connector
-    /// behind it; `ConnectionsService.connectedServices` is what then decides
-    /// whether its chip appears.
-    ///
-    /// Still a keyword guess on the user's words, and still rough — it labels a
-    /// row, it does not route anything. Two keywords went with the services that
-    /// owned them rather than being dropped: "issue" and "pr" are GitHub's. `pr` is matched with a trailing space because bare
-    /// `contains("pr")` hits "approve", "print" and "surprise"; `app` and `ci`
-    /// are gone for the same reason ("happening", "decide") and were never worth
-    /// the false positives.
-    /// `static` and internal rather than private: History's Dispatch panel files
-    /// each job under the same ladder (a dispatch row carries no service of its
-    /// own, only the task's words), and two keyword ladders would drift.
-    static func inferService(from text: String) -> String {
-        let lower = text.lowercased()
-        if lower.contains("email") || lower.contains("gmail") || lower.contains("inbox")
-            || lower.contains("mail") { return "Gmail" }
-        if lower.contains("granola") { return "Granola" }
-        if lower.contains("slack") { return "Slack" }
-        if lower.contains("github") || lower.contains("pull request") || lower.contains("pr ")
-            || lower.contains("issue") || lower.contains("repo") || lower.contains("merge")
-            || lower.contains("workflow") { return "GitHub" }
-        if lower.contains("notion") || lower.contains("page") || lower.contains("doc")
-            || lower.contains("note") || lower.contains("database") { return "Notion" }
-        if lower.contains("calendar") || lower.contains("meeting") || lower.contains("schedule")
-            || lower.contains("invite") || lower.contains("invitation")
-            || lower.contains("event") { return "Calendar" }
-        // No `Kiloforge` branch since 2026-08-19: the operator-only MCP that made
-        // "build" and "testflight" mean something came off the mint, so a turn
-        // labelled that way would name a service nothing can reach. Unlike GitHub
-        // and Notion — kept here because a question about a pull request is still
-        // about a pull request — there is no user-facing subject left to label.
-        // `CommandRecord.knownServices` keeps the row so stored turns still draw.
-        return "General"
+        lastCompletedTurn = turnHistory.complete(record)
     }
 }
 
@@ -1973,9 +2115,13 @@ extension RealtimeService {
     /// Opens the local call on the conversation that is already in progress.
     func beginLocalVoice(engine: LocalVoiceBrain.Engine, reason: String) {
         RealtimeLog.log("local-voice: standing in for Live on \(engine.rawValue) — \(reason)")
+        let trace = diagnostics
+        trace?.record(.fallbackSelected, ["engine": engine.rawValue,
+            "reason": reason == "fully local mode" ? "user_selected_local" : "live_unavailable"])
+        voiceNotice = reason == "fully local mode" ? "Using on-device voice." : "Live is unavailable. Using the system voice."
         let call = LocalVoiceCall(microphone: LocalMicrophone(queue: Container.shared.localVoiceQueue()),
                                   speech: Container.shared.localSpeech(),
-                                  conversationId: activeConversationId?.uuidString)
+                                  conversationId: activeConversationId?.uuidString, diagnostics: trace)
         if LocalInbox.isAvailable {
             let inbox = LocalInbox(engine: engine, conversationId: activeConversationId?.uuidString)
             inbox.onFocus = { [weak self] focus in
@@ -1986,7 +2132,6 @@ extension RealtimeService {
         }
         localVoice = call
         localVoiceEngine = engine
-        turnFailure = nil
         sessionState = .connecting
         call.onState = { [weak self] state in
             guard let self, self.isConversing, self.localVoice === call else { return }
@@ -1994,19 +2139,20 @@ extension RealtimeService {
         }
         call.onUserTranscript = { [weak self] text, _ in
             guard let self else { return }
-            self.turnFailure = nil
-            if self.commandStartTime == nil { self.commandStartTime = Date() }
+            if self.commandStartTime == nil { self.commandStartTime = self.telemetryNow() }
             if !text.isEmpty { self.lastCommandText = text }
         }
         call.onAssistantTranscript = { [weak self] text, isFinal in
             guard let self, self.isConversing else { return }
+            self.responseItemID = nil
+            self.responseTurnID = nil
             self.responseText = SpokenAddress.written(text)
             self.answerIsStale = false
             if isFinal { self.finalizeTurn() }
         }
         call.onTurnFailed = { [weak self] message in
-            self?.turnFailure = message
             self?.turnSteps = []
+            self?.voiceNotice = message
         }
         call.onEndRequested = { [weak self] in
             guard let self, self.isConversing else { return }
@@ -2014,15 +2160,20 @@ extension RealtimeService {
         }
         Task { [weak self] in
             do {
+                try await Container.shared.voiceAudioHandoff().wait()
+                guard let self, self.isConversing, self.localVoice === call else { return }
                 try await call.start(engine: engine)
-                guard let self, self.isConversing, self.localVoice === call else {
+                guard self.isConversing, self.localVoice === call else {
                     await call.stop()
                     return
                 }
+                trace?.record(.fallbackReady, ["engine": engine.rawValue])
                 self.micIsLive = true
                 self.startLiveActivity("local voice connected")
             } catch {
                 guard let self, self.localVoice === call else { return }
+                trace?.record(.fallbackFailed, VoiceDiagnostics.failure(error))
+                trace?.record(.sessionEnded, ["reason": "fallback_start_failed"])
                 RealtimeLog.log("local-voice: start failed \(error.localizedDescription)")
                 self.stopLocalVoice()
                 self.isConversing = false
@@ -2037,7 +2188,7 @@ extension RealtimeService {
         guard let call = localVoice else { return }
         localVoice = nil
         localVoiceEngine = nil
-        Task { await call.stop() }
+        Container.shared.voiceAudioHandoff().release { await call.stop() }
     }
 
     /// The orb, tapped while the local call is speaking: stop and listen.

@@ -4,7 +4,7 @@ import FactoryKit
 import Speech
 import SwiftUI
 
-// Onboarding coordinator on a `NavigationStack`: welcome, openAIKey, connectTools, drafts,
+// Onboarding coordinator on a `NavigationStack`: welcome, openAIKey, connectTools,
 // notifications, microphone, speech, preparing. Container view: NO #Preview.
 
 /// Moving between steps and finishing. Which steps exist depends on whether the user is signed in;
@@ -50,11 +50,6 @@ struct OnboardingFlow<Interactor: ViewWithModelLifecycleObserver<OnboardingFlowV
                     // Pushed on a finished Google sign-in; back would only reopen its consent.
                     .navigationBarBackButtonHidden(true)
 
-            case .drafts:
-                OnboardingDraftsViewComponent.make(
-                    onNext: { interactor.advance(viewModel: viewModel) }
-                )
-
             case .notifications:
                 OnboardingNotificationsViewComponent.make(
                     onNext: { interactor.advance(viewModel: viewModel) }
@@ -98,7 +93,7 @@ struct OnboardingFlowComponent {
 final class OnboardingFlowViewModel: ViewModel {
     enum Step: Int, CaseIterable {
         case openAIKey, welcome, microphone, speech, connectTools,
-             notifications, drafts, preparing
+             notifications, preparing
 
         static let flowSteps: [Step] = [
             // The key straight after the welcome page's Google consent: nothing before it calls
@@ -107,7 +102,6 @@ final class OnboardingFlowViewModel: ViewModel {
             .welcome, .openAIKey, .microphone, .speech,
             .connectTools,
             .notifications,
-            // .drafts,
             .preparing
         ]
     }
@@ -127,8 +121,8 @@ final class OnboardingFlowViewModel: ViewModel {
 
 @MainActor
 final class OnboardingFlowInteractor: ViewModelInteractor<OnboardingFlowViewModel> {
+    @Injected(\.onboardingAudioQueue) private var audioQueue
     @Injected(\.backend) private var backend
-    @Injected(\.connections) private var connections
     @Injected(\.userProfile) private var userProfile
     @Injected(\.voiceLauncher) private var voiceLauncher
     @Injected(\.realtimeService) private var realtimeService
@@ -160,27 +154,31 @@ final class OnboardingFlowInteractor: ViewModelInteractor<OnboardingFlowViewMode
         finished = true
         // The flow is over, so an applied profile may decide this again.
         userProfile.completesOnboarding = true
-        // If the preparing screen's session is up, ask it to speak; otherwise arm the greeting flag
-        // for `CommandView`'s dial. Writing it after `speakOpening` fired would greet twice.
-        if realtimeService.isConversing {
-            realtimeService.speakOpening()
-        } else {
-            UserDefaults.standard.set(true, forKey: FullDuplexConfig.pendingGreetingKey)
+        Task {
+            do {
+                let available = try await audioQueue.run("onboarding completion input availability") {
+                    OnboardingAudioSession.hasInputDevice
+                }
+                if available {
+                    if realtimeService.isConversing {
+                        realtimeService.speakOpening()
+                    } else {
+                        UserDefaults.standard.set(true, forKey: FullDuplexConfig.pendingGreetingKey)
+                    }
+                    voiceLauncher.requestLaunch(source: "onboarding")
+                } else {
+                    UserDefaults.standard.removeObject(forKey: FullDuplexConfig.pendingGreetingKey)
+                }
+            } catch {
+                RealtimeLog.log("onboarding: completion audio unavailable: \(error.localizedDescription)")
+            }
+            OnboardingState.complete()
         }
-        voiceLauncher.requestLaunch(source: "onboarding")
-        // The flag `RootView` gates on, through `OnboardingState`; `RootView`'s `@AppStorage`
-        // observes it.
-        OnboardingState.complete()
     }
 }
 
 extension OnboardingFlowInteractor: OnboardingFlowHandler {
     func advance(viewModel: OnboardingFlowViewModel) {
-        // Guard: the drafts step's copy names Gmail Drafts. It only ever drops a later step, so the
-        // snapshot on `steps` doesn't shift.
-        if viewModel.step == .connectTools, connections.gmailAccounts.isEmpty {
-            viewModel.steps.removeAll { $0 == .drafts }
-        }
         // A permission already answered is dropped rather than shown and skipped.
         if AVAudioApplication.shared.recordPermission != .undetermined,
            !viewModel.path.contains(.microphone) {

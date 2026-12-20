@@ -3,6 +3,7 @@ import Foundation
 /// The in-app-only representation of the Feed stage Jo is speaking about. It contains no
 /// actions and is never sent to the broker or Live Activity.
 enum FeedFocus: Hashable, Sendable {
+    case overview(FeedOverview)
     case email(Email)
     case emailStatus(EmailStatus)
     case slack(Slack)
@@ -20,6 +21,13 @@ enum FeedFocus: Hashable, Sendable {
         let account: String
         var position: Int
         var total: Int?
+        var messageId: String? = nil
+        var threadId: String? = nil
+        var isBackgroundResult = false
+        var isFeedSelection = false
+
+        var displayedPosition: Int? { isBackgroundResult || isFeedSelection || total == nil ? nil : position }
+        var displayedTotal: Int? { displayedPosition == nil ? nil : total }
 
         var pageTotal: Int? {
             guard let total, total > 0 else { return nil }
@@ -130,7 +138,7 @@ enum FeedFocus: Hashable, Sendable {
     /// or the summary is up.
     var isSettled: Bool {
         switch self {
-        case .email, .slack, .about, .calendar(.loading): return false
+        case .overview, .email, .slack, .about, .calendar(.loading): return false
         case .emailStatus, .slackStatus, .tip, .calendar, .complete: return true
         }
     }
@@ -163,9 +171,25 @@ struct FeedFocusTracker: Sendable {
 
     mutating func refreshEmailProgress(_ progress: LocalTriageQueue.Progress) -> FeedFocus? {
         guard case .email(var email) = focus,
+              !email.isBackgroundResult, !email.isFeedSelection,
+              let id = email.messageId, !id.isEmpty,
+              email.messageId == progress.messageId,
+              email.threadId == progress.threadId,
               email.account.caseInsensitiveCompare(progress.account ?? "") == .orderedSame else { return focus }
-        email.position = progress.displayPosition ?? progress.position
-        email.total = progress.displayQueued ?? progress.queued
+        let position: Int, total: Int
+        if let groupedPosition = progress.displayPosition, let groupedTotal = progress.displayQueued {
+            position = groupedPosition; total = groupedTotal
+        } else {
+            position = progress.position; total = progress.queued
+        }
+        // An incomplete or terminal snapshot cannot describe an actionable email's counter.
+        guard !progress.done, position > 0, total >= position else {
+            email.total = nil
+            focus = .email(email)
+            return focus
+        }
+        email.position = position
+        email.total = total
         focus = .email(email)
         return focus
     }
@@ -175,12 +199,26 @@ struct FeedFocusTracker: Sendable {
     @discardableResult
     mutating func applyTriage(
         output: String,
-        queuePosition: Int? = nil,
-        queueTotal: Int? = nil,
-        displayPosition: Int? = nil,
-        displayTotal: Int? = nil
+        progress: LocalTriageQueue.Progress? = nil
     ) -> FeedFocus? {
         guard let object = Self.object(from: output) else {
+            return focus
+        }
+
+        if let kind = object["desktopSelection"] as? String,
+           let selected = object["selection"] as? [String: Any] {
+            terminalResponsePending = false
+            if kind == "Slack" {
+                applySlack(step: ["item": selected, "position": 1])
+            } else if kind == "Calendar", let id = selected["event_id"] as? String,
+                      let account = selected["account"] as? String {
+                let parser = ISO8601DateFormatter()
+                focus = .calendar(.agenda(events: [.init(id: id, account: account,
+                    title: selected["title"] as? String ?? "Untitled event", location: selected["location"] as? String,
+                    start: (selected["start"] as? String).flatMap(parser.date),
+                    end: (selected["end"] as? String).flatMap(parser.date),
+                    allDay: (selected["start"] as? String)?.count == 10)], partial: false))
+            }
             return focus
         }
 
@@ -189,19 +227,28 @@ struct FeedFocusTracker: Sendable {
             terminalResponsePending = false
             return focus
         }
+        if let payload = object["overview"] as? [String: Any], let overview = FeedOverview(payload: payload) {
+            terminalResponsePending = false
+            focus = .overview(overview)
+            return focus
+        }
         if let items = (object["about"] as? [String: Any])?["items"] as? [String], !items.isEmpty {
             focus = .about(items)
             return focus
         }
         if let item = object["item"] as? [String: Any] {
-            let position = displayPosition ?? Self.int(object["position"]) ?? queuePosition ?? 1
+            let position = Self.int(object["position"]) ?? 1
             let email = FeedFocus.Email(
                 sender: Self.string(item["from"], fallback: "Unknown sender"),
                 subject: Self.string(item["subject"], fallback: "No subject"),
                 snippet: Self.string(item["snippet"], fallback: ""),
                 account: Self.string(item["account"], fallback: ""),
                 position: position,
-                total: displayTotal ?? queueTotal,
+                total: nil,
+                messageId: item["id"] as? String,
+                threadId: item["threadId"] as? String,
+                isBackgroundResult: Self.bool(object["presentedForOutcome"]) == true,
+                isFeedSelection: Self.bool(object["selectedFromFeed"]) == true,
                 received: Self.date(item["date"]),
                 threadIndex: (object["thread"] as? [String: Any]).flatMap { Self.int($0["index"]) },
                 threadCount: (object["thread"] as? [String: Any]).flatMap { Self.int($0["queued"]) },
@@ -211,10 +258,17 @@ struct FeedFocusTracker: Sendable {
             summary.email = .reviewing
             terminalResponsePending = false
             focus = .email(email)
+            if let progress { return refreshEmailProgress(progress) }
             return focus
         }
 
         let interstitial = object["interstitial"] as? String
+        if interstitial == "mailbox_handoff" {
+            focus = nil
+            terminalResponsePending = false
+            summary.email = .reviewing
+            return focus
+        }
         // Important Slack between the important mail and the rest: its first conversation.
         if interstitial == "slack", let slackStep = object["slackStep"] as? [String: Any] {
             applySlack(step: slackStep)
@@ -232,7 +286,7 @@ struct FeedFocusTracker: Sendable {
 
         terminalResponsePending = interstitial == "feed"
         let priorFocus = focus
-        let queued = Self.int(object["queued"]) ?? queueTotal
+        let queued = Self.int(object["queued"])
         let emailStatus: FeedFocus.EmailStatus
         if queued == 0 || Self.bool(object["empty"]) == true {
             emailStatus = .empty

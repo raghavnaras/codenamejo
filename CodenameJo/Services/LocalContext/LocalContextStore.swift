@@ -20,6 +20,12 @@ final class LocalContextStore: Sendable {
     /// unrelated English sentences around 0.2–0.4, so this is deliberately above that.
     static let similarityFloor: Float = 0.55
 
+    static func vectorDiagnostic(count: Int, best: Float?) -> String {
+        let score = Double(best ?? Float.zero).formatted(.number.precision(.fractionLength(3)).locale(Locale(identifier: "en_US_POSIX")))
+        let floor = Double(similarityFloor).formatted(.number.precision(.fractionLength(2)).locale(Locale(identifier: "en_US_POSIX")))
+        return "localContext: vector scanned \(count), best \(score), floor \(floor)"
+    }
+
     /// The most rows the vector scan will load and score. A cap on the phone's work, not
     /// on what comes back — `textLimit` still decides that.
     static let vectorScanLimit = 500
@@ -341,9 +347,7 @@ final class LocalContextStore: Sendable {
                             return (row, ContextEmbedding.similarity(queryVector, vector))
                         }
                         .sorted { $0.1 > $1.1 }
-                    RealtimeLog.log(String(
-                        format: "localContext: vector scanned %d, best %.3f, floor %.2f",
-                        scored.count, scored.first?.1 ?? 0, Self.similarityFloor))
+                    RealtimeLog.log(Self.vectorDiagnostic(count: scored.count, best: scored.first?.1))
                     let ranked = scored.filter { $0.1 >= Self.similarityFloor }
                         .prefix(limit)
                         .map(\.0)
@@ -640,7 +644,7 @@ final class LocalContextStore: Sendable {
         // The Superhuman connector is gone.
         migrator.registerMigration("v40-drop-superhuman", migrate: RetiredSuperhumanSchema.drop)
         migrator.registerMigration("v41-workspace-profiles", migrate: WorkspaceProfileRows.createSchema)
-        migrator.registerMigration("v42-email-categories", migrate: EmailCategoryRows.createSchema)
+        migrator.registerMigration("v42-email-categories", migrate: RetiredEmailCategorySchema.createSchema)
         migrator.registerMigration("v43-turn-record", migrate: TurnStore.addRecord)
         migrator.registerMigration("v44-queue-snapshot-owner", migrate: DailyEmailQueueSnapshotRecord.addOwner)
         // The Better Auth user id is gone; every row it owned moves to this install's id.
@@ -653,6 +657,13 @@ final class LocalContextStore: Sendable {
         migrator.registerMigration("v46-custom-commands", migrate: CustomCommandRows.createSchema)
         migrator.registerMigration("v47-calendar-busy-fields", migrate: CalendarStore.addBusyFields)
         migrator.registerMigration("v48-mail-message-bodies", migrate: MailStore.createBodies)
+        migrator.registerMigration("v49-drop-email-categories") { db in
+            try db.execute(sql: "DROP TABLE IF EXISTS email_category")
+        }
+        migrator.registerMigration("v50-mailbox-feed-order", migrate: WorkspaceProfileRows.addFeedOrder)
+        migrator.registerMigration("v51-turn-job-outcomes", migrate: TurnStore.createJobOutcomes)
+        migrator.registerMigration("v52-feed-sections", migrate: WorkspaceProfileRows.addFeedSections)
+        migrator.registerMigration("v53-feed-progress", migrate: WorkspaceProfileRows.addFeedProgress)
         return migrator
     }
 }

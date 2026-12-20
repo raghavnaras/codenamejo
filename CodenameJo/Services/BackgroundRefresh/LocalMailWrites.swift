@@ -14,13 +14,13 @@ enum LocalMailWrites {
 
     /// - Parameter defer: the caller advances on the receipt, so the Gmail call may land after it.
     static func run(name: String, argumentsJSON: String, defer deferred: Bool,
-                    conversationId: String? = nil) async -> FullDuplexBroker.ToolResult {
+                    conversationId: String? = nil, source: GmailManageTools.WriteSource? = nil) async -> FullDuplexBroker.ToolResult {
         let args = (try? JSONSerialization.jsonObject(with: Data(argumentsJSON.utf8))) as? [String: Any] ?? [:]
         let started = Date()
         do {
             let result = name == "count_messages"
                 ? try await count(args)
-                : try await write(name, args, deferred: deferred, conversationId: conversationId)
+                : try await write(name, args, deferred: deferred, conversationId: conversationId, source: source)
             RealtimeLog.log("localMailWrites: \(name) \(result.ok == false ? "failed" : "ok") in "
                 + "\(Int(Date().timeIntervalSince(started) * 1000))ms — \(result.text.prefix(80))")
             return result
@@ -69,9 +69,9 @@ enum LocalMailWrites {
     // MARK: - The four writes
 
     private static func write(_ name: String, _ given: [String: Any], deferred: Bool,
-                              conversationId: String?) async throws -> FullDuplexBroker.ToolResult {
-        var (args, accounts) = try await Manage.bind(name: name, given)
-        if name == "label_message" { return try await label(args, accounts, deferred: deferred, conversationId: conversationId) }
+                              conversationId: String?, source: Manage.WriteSource?) async throws -> FullDuplexBroker.ToolResult {
+        var (args, accounts) = try await Manage.bind(name: name, given, source: source)
+        if name == "label_message" { return try await label(args, accounts, deferred: deferred, conversationId: conversationId, source: source) }
         guard let messageId = GmailReadTools.string(args, "message_id") else { throw Refusal(text: noMessageId) }
         // A message lives in one mailbox, so which one to archive in is not a question to ask.
         if name == "archive_message", accounts.count > 1, let owner = await owner(of: messageId, among: accounts) {
@@ -79,14 +79,22 @@ enum LocalMailWrites {
             args["account"] = owner
         }
         let account = try Manage.single(accounts)
+        let calendarReceipts = await MainActor.run { Container.shared.dispatchJobs() }
+        func recordCalendarArchive(_ state: String) async {
+            guard name == "archive_message" else { return }
+            await calendarReceipts.recordCalendarArchive(conversationID: conversationId, account: account,
+                messageID: messageId, state: state)
+        }
         if deferred {
             let pending = try await enqueue(name, account: account, messageId: messageId, conversationId: conversationId)
+            await recordCalendarArchive("pending")
             return .init(text: queuedText[name] ?? "", ok: true, pendingArchive: pending)
         }
 
         let token = try await GmailReadTools.token(account)
         let effects = Manage.Effects()
         let run = { (id: String) async throws in
+            try await source?.validate(messageID: id)
             switch name {
             case "archive_message":
                 try await Manage.modifyThreadWide(token, account: account, id: id, add: [], remove: ["INBOX", "UNREAD"], effects)
@@ -104,18 +112,21 @@ enum LocalMailWrites {
                let pending = try? await enqueue(name, account: account, messageId: messageId,
                     threadId: effects.list.first?.threadId, conversationId: conversationId,
                     delay: PendingMailWritePolicy.delay(attempt: 1)) {
+                await recordCalendarArchive("pending")
                 return .init(text: "Archiving. The archive is queued for background retry. Say exactly \"Archiving\" "
                     + "and continue; do not wait or claim it has finished.", ok: true, pendingArchive: pending)
             }
+            await recordCalendarArchive("unconfirmed — archive failed")
             return .init(text: failure(error, account: account, operation: name, threadStep: threadStep), ok: false,
                          effects: effects.list.isEmpty ? nil : effects.list)
         }
+        await recordCalendarArchive("confirmed")
         return .init(text: receipt(name, account: account), ok: true, effects: effects.list)
     }
 
     private static let queuedText = [
-        "archive_message": "Archived. The archive is queued durably; keep pending status internal and continue with "
-            + "the next item without waiting.",
+        "archive_message": "Archiving. Gmail has not confirmed the queued archive yet. Continue with "
+            + "the next item without waiting, but do not say it is archived until confirmation arrives.",
         "mark_spam": "The spam action is queued durably. Keep retry status internal and do not speak a spam receipt. "
             + "Follow the supplied queue state; do not advance it yourself.",
         "trash_message": "The move to Trash is queued durably. Follow the supplied queue state and do not advance again.",
@@ -179,7 +190,7 @@ enum LocalMailWrites {
     // MARK: - label_message
 
     private static func label(_ args: [String: Any], _ accounts: [String], deferred: Bool,
-                              conversationId: String?) async throws -> FullDuplexBroker.ToolResult {
+                              conversationId: String?, source: Manage.WriteSource?) async throws -> FullDuplexBroker.ToolResult {
         guard let label = GmailReadTools.string(args, "label") else {
             throw Refusal(text: "No label given — ask the user what to call it.")
         }
@@ -191,9 +202,13 @@ enum LocalMailWrites {
         let byRule = !alsoArchive && StandingRule.archiveAfterLabel.isOn
 
         let labels = try await Manage.labels(token)
-        // A spoken name can arrive split into words ("Kilo Forge"): that is the label, not a near miss.
-        let existing = labels.first { $0.name.lowercased() == label.lowercased() }
-            ?? labels.first { $0.user && normalized($0.name) == normalized(label) }
+        let savedID = GmailReadTools.string(args, "label_id")
+        let existing = savedID.flatMap { id in labels.first { $0.id == id } }
+            ?? (savedID == nil ? labels.first { $0.name.lowercased() == label.lowercased() }
+                ?? labels.first { $0.user && normalized($0.name) == normalized(label) } : nil)
+        if savedID != nil, existing?.user != true || existing?.name.caseInsensitiveCompare(label) != .orderedSame {
+            throw Refusal(text: "The command's saved label is missing or renamed in this account. Correct the command before running it again.")
+        }
         if existing == nil, let refusal = similarRefusal(label, labels: labels, createNew: strictJSONBool(args["create_new"]) == true) {
             throw Refusal(text: refusal)
         }
@@ -203,9 +218,11 @@ enum LocalMailWrites {
             : "Labelled \"\(name)\" in \(account)."
 
         let apply = { (effects: Manage.Effects) async throws in
+            try await source?.validate(messageID: messageId)
             let labelId: String
             if let existing { labelId = existing.id } else { labelId = try await Manage.resolveLabel(token, label) }
             try await retryingDeadId("label_message", token: token, args: args, messageId: messageId) { id in
+                try await source?.validate(messageID: id)
                 let confirmed = try await Manage.modify(token, account: account, id: id, add: [labelId],
                     remove: (alsoArchive ? ["INBOX"] : []) + ["UNREAD"], effects)
                 // A rule that cannot file is not a label that failed: the message stays in the inbox and comes round again.
@@ -214,7 +231,7 @@ enum LocalMailWrites {
                     try await Manage.modifyThread(token, account: account, threadId: confirmed.threadId,
                                                   add: [], remove: ["INBOX", "UNREAD"], effects)
                 } catch {
-                    RealtimeLog.log("localMailWrites: archive after label failed — \(Manage.detail(error))")
+                    throw Refusal(text: "The label was applied, but archiving failed: \(Manage.detail(error)). Retry only the archive.")
                 }
             }
         }

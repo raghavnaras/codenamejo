@@ -2,30 +2,16 @@ import Foundation
 import CryptoKit
 import FactoryKit
 
-/// Model-facing queue payloads never expose mailbox counts unless the user asks for one.
-enum EmailQueueSpeechContract {
-    private static let hiddenCountKeys: Set<String> = ["left", "leftAtLeast", "unreadLeft"]
-
-    static func sanitize(_ payload: [String: Any]) -> [String: Any] {
-        payload.reduce(into: [:]) { clean, entry in
-            guard !hiddenCountKeys.contains(entry.key) else { return }
-            clean[entry.key] = sanitizeValue(entry.value)
-        }
-    }
-
-    private static func sanitizeValue(_ value: Any) -> Any {
-        if let object = value as? [String: Any] { return sanitize(object) }
-        if let array = value as? [Any] { return array.map(sanitizeValue) }
-        return value
-    }
-}
-
 /// The email triage queue (`triage_next`) for one connected account, walked and acted on on this phone.
 /// Pages come from `MailStore` when the cache covers the scope, otherwise from Gmail with the phone's grant.
 actor LocalTriageQueue {
+    private typealias NavigationStage = TriageNavigation.Stage
+
     private var preparationChanged: (@Sendable () async -> Void)?
 
     private let mailAccounts: @Sendable () async -> [String]
+    private let feedSectionLoader: (@Sendable (FeedSection) async -> [Item]?)?
+    private let profileRows: WorkspaceProfileRows
     private let unreadOpeningLoader: @Sendable (String) async -> [MailStore.Ingest]?
     private var enrichmentTasks: [String: Task<Void, Never>] = [:]
     private var enrichmentRequestedAgain: Set<String> = []
@@ -34,11 +20,11 @@ actor LocalTriageQueue {
     private var preparingDailySnapshot = false
     private var presentedTopicKeys: Set<String> = []
 
-    init(liveFeatures: Bool = false, mailAccounts: @escaping @Sendable () async -> [String] = {
+    init(liveFeatures: Bool = false, profileRows: WorkspaceProfileRows = Container.shared.workspaceProfileRows(), mailAccounts: @escaping @Sendable () async -> [String] = {
         // Only the active profile's inboxes. Snapshots are account-keyed, so each profile
         // resumes its own cursor.
         return ProfileRuntime.allowedMailAccounts(GoogleAccountStore.mailAccounts())
-    }, unreadOpeningLoader: @escaping @Sendable (String) async -> [MailStore.Ingest]? = { account in
+    }, feedSectionLoader: (@Sendable (FeedSection) async -> [Item]?)? = nil, unreadOpeningLoader: @escaping @Sendable (String) async -> [MailStore.Ingest]? = { account in
         guard case .success(let token) = await GoogleCredential.token(for: account) else { return nil }
         do {
             let refs = try await GmailAPI.recentMessageIds(
@@ -51,6 +37,8 @@ actor LocalTriageQueue {
             return nil
         }
     }) {
+        self.feedSectionLoader = feedSectionLoader
+        self.profileRows = profileRows
         self.mailAccounts = mailAccounts
         self.unreadOpeningLoader = unreadOpeningLoader
         self.liveFeatures = liveFeatures
@@ -67,6 +55,18 @@ actor LocalTriageQueue {
         feedProfileId = current?.id
         profileHandoff.configure(current: current, profiles: profiles, enabled: enabled)
         if !newCall { feedEligible = sequentialFeed }
+        if !newCall, sequentialFeed, ProfileRuntime.snapshot?.feedSections != nil, profileChanged {
+            rankedOverview = nil
+            sectionState.plan = ProfileRuntime.snapshot?.feedSections
+            sectionState.profileID = ProfileRuntime.snapshot?.profileId
+            cancelSectionPreparation()
+            sectionState.active = nil
+            sectionState.completed = []
+            sectionState.progressLoaded = false
+            calendarAgendaPrefetch?.cancel()
+            calendarAgendaPrefetch = nil
+            calendarAgendaPrepared = nil
+        }
         if dynamicSlackFeed && (newCall || profileChanged) {
             slackFeedPrefetch?.cancel()
             slackFeedPrefetched = nil
@@ -102,24 +102,245 @@ actor LocalTriageQueue {
             input, store: store,
             startsNewSession: startsNewSession, dealtWith: dealtWith)
     }
+    #if targetEnvironment(macCatalyst)
+    enum DesktopStatus: String, Sendable { case idle, ready, loading, unavailable, nextInbox, complete }
+    struct DesktopSnapshot: Sendable, Equatable {
+        var items: [Item]
+        var currentID: String?
+        var account: String?
+        var scope: String
+        var status: DesktopStatus
+        var revision: Int = 0
+        var sections: [DesktopFeedSection]? = nil
+        var overview: FeedOverview? = nil
+        var selectedRow: DesktopFeedRow? = nil
+        var selectionError: String? = nil
+    }
+    private var lastDesktopSnapshot: DesktopSnapshot?
+    private var selectedSupplement: DesktopFeedRow?
+    private var refreshingDesktopFeed = false
 
-    /// How an item is presented, per voice model. Live reads the message because it invents senders
-    /// and subjects from the step alone; Realtime is accurate from the snippet.
-    private static let liveBodySummary =
-        "Automatically include what its body is about and what the sender wants, in your own "
-            + "words. Delegate retrieval of the current message body unless it is already "
-            + "supplied. Never volunteer when it was sent; give the sent date only if they ask, "
-            + "and then use the message's own date, never one from the body. If unavailable, say "
-            + "so. Summarize only this selected chain and its latest reply; retrieve needed "
-            + "members without mixing other chains. Do not advance for retrieval. "
-    private static let realtimeBodySummary =
-        "Say what it is about from item.subject, item.snippet and the supplied conversation "
-            + "context. Presenting an item costs no tool call: never read the message, search "
-            + "context for its body, or announce a lookup. Never volunteer when it was sent; "
-            + "give the sent date only if they ask, and then use item.date. Summarize only this "
-            + "selected chain and its latest reply from the context supplied, never mixing other "
-            + "chains. Only an explicit request for what it says or for more detail calls the "
-            + "full-message read tool, and only then may the summary be extended. "
+    /// Refresh prepared work without advancing, replacing the current item, or replaying actions.
+    func refreshDesktopFeed(store: MailStore) async -> String? {
+        guard !refreshingDesktopFeed else { return nil }
+        guard !mailboxUpdateInFlight, queueBuildsInFlight == 0 else {
+            return "The feed is changing. Try refreshing again in a moment."
+        }
+        refreshingDesktopFeed = true
+        defer { refreshingDesktopFeed = false }
+        refreshConfiguredSections()
+        let gen = generation, lifetime = reconciliationLifetime
+        let profile = ProfileRuntime.snapshot
+        func stillCurrent() -> Bool {
+            let current = ProfileRuntime.snapshot
+            return generation == gen && reconciliationLifetime == lifetime && current?.profileId == profile?.profileId
+                && current?.emails == profile?.emails && current?.membershipRevision == profile?.membershipRevision
+                && current?.feedSections == profile?.feedSections
+        }
+        var incomplete = false
+        if let plan = sectionState.plan {
+            await sectionState.preparation?.value
+            guard stillCurrent() else { return "The feed changed during refresh. Try again." }
+            var refreshedMailboxes: [String: Bool] = [:]
+            for section in plan where section.enabled && section.isMail {
+                if feedSectionLoader == nil {
+                    let account = (section.account ?? "").lowercased()
+                    if refreshedMailboxes[account] == nil {
+                        let page = await TriageMailSource.livePage(before: nil, scope: .all,
+                            accounts: [account], grouping: grouping, store: store,
+                            unreadOpeningLoader: unreadOpeningLoader, cached: { _ in })
+                        guard stillCurrent() else { return "The feed changed during refresh. Try again." }
+                        if case .success(_, _, let complete) = page { refreshedMailboxes[account] = complete }
+                        else { refreshedMailboxes[account] = false }
+                    }
+                    guard refreshedMailboxes[account] == true else { incomplete = true; continue }
+                }
+                let page = await loadFeedSection(section, store: store)
+                guard stillCurrent() else { return "The feed changed during refresh. Try again." }
+                guard !page.stage.stalled else { incomplete = true; continue }
+                let fresh = desktopRefreshEligible(page.stage.items)
+                if section.id == sectionState.active?.id {
+                    appendPage(fresh)
+                    total = max(total, items.reduce(0) { $0 + count($1) })
+                    stalled = false
+                } else {
+                    var stage = page.stage
+                    stage.items = fresh
+                    sectionState.prepared[section.id] = .init(stage: stage, band: page.band,
+                        score: page.score, beforeID: page.beforeID, preparedAt: page.preparedAt)
+                    if !fresh.isEmpty { sectionState.completed.remove(section.id) }
+                }
+            }
+        } else if running {
+            let page = await livePage(before: nil, store: store, scope: scope)
+            guard stillCurrent() else { return "The feed changed during refresh. Try again." }
+            if case .success(let incoming, _, let complete) = page {
+                appendPage(desktopRefreshEligible(incoming))
+                total = max(total, items.reduce(0) { $0 + count($1) })
+                incomplete = !complete
+                if complete { stalled = false }
+            } else { incomplete = true }
+        }
+        if dynamicSlackFeed {
+            let loaded = await SlackQueueRefresh.fetch(trigger: "desktop_refresh", scope: profile)
+            guard stillCurrent() else { return "The feed changed during refresh. Try again." }
+            if let loaded, let queue = loaded.queue {
+                slackFeedPrefetched = (profile?.profileId, loaded)
+                await Container.shared.localSlack().mergeDesktopRefresh(queue)
+                let report = queue.report
+                incomplete = incomplete || !(report.workspacesUnavailable ?? []).isEmpty
+                    || report.unchecked > 0 || report.unreachable > 0 || report.readStateUnknown > 0 || report.dmsUnavailable == true
+            } else { incomplete = true }
+        }
+        if sectionState.plan?.contains(where: { $0.enabled && $0.kind == .calendar }) == true {
+            let granted = GoogleAccountStore.all().filter { GoogleCredential.calendarScopes.allSatisfy($0.scopes.contains) }.map(\.email)
+            let accounts = ProfileRuntime.allowedMailAccounts(granted)
+            if !accounts.isEmpty {
+                let agenda = await CalendarSearch.feedAgenda(accounts: accounts,
+                    store: CalendarStore(database: Container.shared.localContext().dbPool), forceRefresh: true)
+                guard stillCurrent() else { return "The feed changed during refresh. Try again." }
+                if let agenda, agenda.successful { calendarAgendaPrepared = agenda; calendarAgendaPrefetch = Task { agenda } }
+                else { incomplete = true }
+            }
+        }
+        guard stillCurrent() else { return "The feed changed during refresh. Try again." }
+        await checkpoint(store: store)
+        await preparationChanged?()
+        return incomplete ? "Some sources couldn’t refresh. Your place and available work are kept. Try again." : nil
+    }
+
+    private func desktopRefreshEligible(_ incoming: [Item]) -> [Item] {
+        Self.gmailEligible(incoming, dealtWithThisWalk: gmailWalkDealtWith.union(dealtAt.keys)
+            .union(dispatchSweepIDs).union(navigationSuppressedIDs)).compactMap { item in
+            item.keeping(item.conversation.filter { member in
+                !pendingArchives.contains { $0.matches(account: item.account, ids: [member.id], threadId: member.threadId ?? item.threadId) }
+            })
+        }
+    }
+    private var desktopSelectionError: String?
+    private var preferredDesktopOpening: (row: DesktopFeedRow, profileID: String?)?
+
+    var hasSelectedSupplement: Bool { selectedSupplement != nil }
+
+    func preferDesktopOpening(_ row: DesktopFeedRow?, profileID: String?) {
+        preferredDesktopOpening = row.map { ($0, profileID) }
+    }
+
+    func selectPreparedSupplement(_ row: DesktopFeedRow, profileID: String?, slack: [DesktopFeedRow] = []) async -> DesktopFeedRow? {
+        let accounts = await mailAccounts()
+        let teams = await MainActor.run { Set(SlackWorkspace.served(profileId: profileID).map(\.teamId)) }
+        guard ProfileRuntime.snapshot?.profileId == profileID, !mailboxUpdateInFlight,
+              let actual = (DesktopSessionFeed(mail: desktopSnapshot()).rows + slack).first(where: { $0.id == row.id }),
+              actual.selection == nil, actual.previewFocus != nil, actual.context != nil else { return nil }
+        if case .calendar(.agenda(let events, _)) = actual.previewFocus,
+           !events.allSatisfy({ event in accounts.contains { $0.caseInsensitiveCompare(event.account) == .orderedSame } }) { return nil }
+        if actual.source == "Slack" {
+            guard let context = actual.context,
+                  let payload = try? JSONSerialization.jsonObject(with: Data(context.utf8)) as? [String: Any],
+                  let team = payload["team_id"] as? String, teams.contains(team) else { return nil }
+        }
+        actionOutcome = nil
+        selectedSupplement = actual
+        desktopSelectionError = nil
+        return actual
+    }
+
+    func desktopSnapshot() -> DesktopSnapshot {
+        if sectionState.plan != nil { return configuredDesktopSnapshot() }
+        let accounts = ProfileRuntime.allowedMailAccounts(walkAccounts ?? [])
+        let current = desktopPreparedItems()
+        let future = inboxAheadFirst(Self.refillTarget) + accounts.filter {
+            $0.caseInsensitiveCompare(activeAccount ?? "") != .orderedSame
+                && !completedAccounts.contains($0.lowercased())
+        }.flatMap { mailboxAheadItems[$0.lowercased()] ?? [] }
+        var seen = Self.messageKeys(current)
+        let upcoming = future.compactMap { item in
+            item.keeping(item.conversation.filter {
+                !gmailWalkDealtWith.union(navigationSuppressedIDs).contains(Self.messageKey(account: item.account, id: $0.id))
+                    && seen.insert(Self.messageKey(account: item.account, id: $0.id)).inserted
+            })
+        }
+        let status: DesktopStatus = actionOutcome != nil ? .ready : stalled ? .unavailable : offeredAccount != nil ? .nextInbox
+            : running ? (current.isEmpty ? .loading : .ready)
+            : feedEmitted && !more && !stalled ? .complete : .idle
+        var snapshot = DesktopSnapshot(items: Array((current + upcoming).prefix(36)), currentID: actionOutcome?.messageId ?? currentId,
+            account: actionOutcome?.about.account ?? activeAccount, scope: scope.rawValue, status: status,
+            revision: lastDesktopSnapshot?.revision ?? 0, overview: rankedOverview, selectedRow: selectedSupplement)
+        if selectedSupplement != nil { snapshot.currentID = nil }
+        snapshot.selectionError = desktopSelectionError
+        if snapshot != lastDesktopSnapshot { snapshot.revision += 1; lastDesktopSnapshot = snapshot }
+        return snapshot
+    }
+
+    private func configuredDesktopSnapshot() -> DesktopSnapshot {
+        let plan = sectionState.active.map { [$0] } ?? []
+        var seen = actionOutcome.map { Self.messageKeys([$0.item]) } ?? []
+        var count = actionOutcome == nil ? 0 : 1
+        var sections = (plan + upcomingFeedSections).compactMap { section -> DesktopFeedSection? in
+            var rows: [DesktopFeedRow] = []
+            if section.isMail {
+                let activeRows = sectionState.plan?.contains(where: { $0.id == section.id && $0.enabled }) == true
+                    ? desktopPreparedItems() : Array(desktopPreparedItems().prefix(1))
+                let prepared = section.id == sectionState.active?.id ? activeRows
+                    : sectionState.prepared[section.id]?.stage.items ?? []
+                rows = prepared.compactMap { item in
+                    guard let kept = item.keeping(item.conversation.filter({ member in
+                        let key = Self.messageKey(account: item.account, id: member.id)
+                        return !gmailWalkDealtWith.union(navigationSuppressedIDs).contains(key) && seen.insert(key).inserted
+                    })) else { return nil }
+                    return .email(account: kept.account, messageID: kept.id, subject: kept.subject,
+                                  sender: kept.from, reason: kept.importanceWhy, section: section)
+                }
+            } else if section.kind == .calendar, let agenda = calendarAgendaPrepared {
+                rows = CalendarSearch.remaining(agenda).events.map(DesktopFeedRow.calendar)
+            } else if section.kind == .slack {
+                rows = (slackFeedPrefetched?.loaded?.queue?.items ?? []).map {
+                    var row = DesktopFeedRow.slack($0)
+                    row.section = section
+                    return row
+                }
+            }
+            rows = Array(rows.prefix(max(0, 36 - count)))
+            count += rows.count
+            return rows.isEmpty ? nil : .init(section: section, rows: rows)
+        }
+        if let selected = actionOutcome?.item {
+            let section = (plan + upcomingFeedSections).first {
+                $0.account?.caseInsensitiveCompare(selected.account) == .orderedSame
+                    && (sectionState.prepared[$0.id]?.stage.items.contains(where: { $0.id == selected.id }) == true
+                        || $0.id == sectionState.active?.id)
+            } ?? FeedSection(kind: .remaining, account: selected.account)
+            sections.insert(.init(section: section, rows: [.email(account: selected.account, messageID: selected.id,
+                subject: selected.subject, sender: selected.from, reason: selected.importanceWhy, section: section)]), at: 0)
+        }
+        var snapshot = DesktopSnapshot(items: desktopPreparedItems(),
+            currentID: actionOutcome?.messageId ?? (sectionState.active?.isMail == true ? currentId : nil),
+            account: actionOutcome?.about.account ?? activeAccount, scope: sectionState.active?.id ?? "feed",
+            status: stalled ? .unavailable : feedEmitted && upcomingFeedSections.isEmpty ? .complete
+                : sections.isEmpty ? .loading : .ready,
+            revision: lastDesktopSnapshot?.revision ?? 0, sections: sections, selectedRow: selectedSupplement)
+        if selectedSupplement != nil { snapshot.currentID = nil }
+        snapshot.selectionError = desktopSelectionError
+        if snapshot != lastDesktopSnapshot { snapshot.revision += 1; lastDesktopSnapshot = snapshot }
+        return snapshot
+    }
+
+    func desktopPreparedItems() -> [Item] {
+        let queued = running ? Array(items.dropFirst(max(0, position - 1)).filter { $0.acted == nil }.prefix(36)) : []
+        guard let presented = actionOutcome else { return queued }
+        return [presented.item] + queued.filter {
+            $0.id != presented.messageId || $0.account.lowercased() != presented.about.account.lowercased()
+        }
+    }
+    #endif
+
+    private var suppressesMailSelection: Bool {
+        #if targetEnvironment(macCatalyst)
+        selectedSupplement != nil
+        #else
+        false
+        #endif
+    }
 
     var currentMailbox: String? {
         guard running, position >= 1, position <= items.count else { return nil }
@@ -163,289 +384,9 @@ actor LocalTriageQueue {
         localCalendar ? "search_calendar" : "list_calendar_events"
     }
 
-    /// Tools whose receipt is the whole turn: the model says nothing before calling them and leads
-    /// with the receipt, so nothing composes in front of it. Canonicalised the way `markActed` stores it.
-    private static let receiptAfterActing: Set<String> = [
-        "send_email", "forward_email", "create_draft", "unsubscribe_sender",
-    ]
-
     /// How close to the end of the buffer a top-up starts.
-    static let topUpAt = 5
-
-
-    /// What the queue is walking. `important` is the past week of the inbox in our importance order.
-    /// Must match the `scope` enum in `LiveToolSchemas.triageNext` and `QUEUE_SCOPES` in `auth:lib/queue-scopes.ts`.
-    enum Scope: String, Codable, Sendable {
-        case unread
-        case all
-        case important
-
-        /// What this scope walks, for the log.
-        var query: String {
-            switch self {
-            case .all: "in:inbox"
-            case .important: "in:inbox newer_than:7d -from:me"
-            case .unread: "in:inbox is:unread"
-            }
-        }
-
-        /// Whether the unread cache holds this scope's mail. `all` cannot, since the cache holds unread
-        /// mail only; `important`'s week is listed and reconciled in full by `BackgroundMailRefresh`.
-        var cacheCanAnswer: Bool { self == .unread || self == .important }
-
-        /// Whether a page from the cache is the important scope's week rather than the unread pile.
-        var importantOnly: Bool { self == .important }
-
-        /// The pile, named the way it is said out loud. Only read when the user did not
-        /// choose it in the call — see `scopeUnsaid`.
-        var spokenPile: String {
-            switch self {
-            case .all: "your whole inbox, read mail included"
-            case .important: "your most important mail from this week"
-            case .unread: "your unread mail"
-            }
-        }
-
-        /// Whether reaching the end of this queue means the inbox is actually clear. Only `unread`:
-        /// `all` and `important` leave mail behind.
-        var meansInboxZero: Bool { self == .unread }
-
-        /// Every stage, in order. `all` is last because only its end leaves nothing in the inbox unseen.
-        static let scopeChain: [Scope] = [.important, .unread, .all]
-
-        /// Where a walk starts for an account that has chosen no pile: our own ranking of the past
-        /// week, so what the user meets first is what matters most.
-        static let automaticStart: Scope = .important
-
-        /// The stages still to walk from a chosen starting point, including it: a saved pick is
-        /// where the walk starts, not where it stops.
-        var restOfWalk: [Scope] {
-            guard let at = Self.scopeChain.firstIndex(of: self) else { return [self] }
-            return Array(Self.scopeChain[at...])
-        }
-    }
-
-    /// One queued message. Carries no unsubscribe headers; `unsubscribe_sender` reads the message itself.
-    struct Item: Codable, Sendable, Equatable {
-        let account: String
-        var id: String
-        var threadId: String
-        var from: String
-        var subject: String
-        var date: String
-        var snippet: String
-        /// Who it went to, so a sent message can be introduced without a read. Optional so older
-        /// snapshots decode.
-        var recipient: String? = nil
-        /// Gmail's received time in milliseconds. A paging cursor, never put in a payload, because
-        /// numbers in a payload get read aloud.
-        var internalDate: Int64
-        /// What the user did with it, once they have. Set by the tool that did it.
-        var acted: String?
-        /// Whether its unread flag is gone in Gmail. Separate from `acted` because a skip marks read
-        /// and is not an action.
-        var markedRead = false
-        /// Set once when the queue moves forward from this message. Optional so snapshots
-        /// written by older builds decode without a migration.
-        var coachingCounted: Bool? = nil
-        var unresolvedContinuation: Bool? = nil
-        var displayGroupID: String? = nil
-        var threadReadVerified: Bool? = nil
-        var threadMessageCount: Int? = nil
-        var summaryMessages: [Message]? = nil
-        var exchangeContext: [Message]? = nil
-        var messages: [Message]? = nil
-        /// An unsent draft is sitting on this conversation, so the step can say so before
-        /// asking the user what to do with it.
-        var hasDraft: Bool? = nil
-        /// Why this one is in front of them; top band only. The band itself orders and is never spoken.
-        var importanceWhy: String? = nil
-        /// Which band it was walked from. Never in a payload; it only tells the walk where
-        /// the important mail ends.
-        var importanceBand: String? = nil
-        var topicId: String? = nil
-        var topicParts: [Item]? = nil
-
-        var threadIDs: Set<String> { Set(conversation.map { $0.threadId ?? threadId }.filter { !$0.isEmpty }) }
-        var isTopicGroup: Bool { (topicParts?.count ?? 0) > 1 }
-        func thread(for messageID: String) -> String {
-            conversation.first { $0.id == messageID }?.threadId ?? threadId
-        }
-        var unwrappedTopics: [Item] {
-            guard let topicParts else { return [self] }
-            return topicParts.compactMap { part in
-                part.keeping(conversation.filter { part.holds($0.id) })
-            }
-        }
-
-        /// One message inside a queued conversation.
-        struct Message: Codable, Sendable, Equatable {
-            let id: String
-            let from: String
-            let subject: String
-            let date: String
-            let snippet: String
-            let internalDate: Int64
-            /// Who this member went to. See `Item.recipient`.
-            var recipient: String? = nil
-            /// New to the user. `false` for a read message carried only as context.
-            var unread: Bool = true
-            var queueWeight: Int? = nil
-            var exchangeID: String? = nil
-            var ancestryCached: Bool? = nil
-            var rfcMessageID: String? = nil
-            var inReplyTo: String? = nil
-            var references: String? = nil
-            var threadId: String? = nil
-            var topicId: String? = nil
-        }
-
-        /// The conversation's messages, with the pre-grouping shape folded in, so nothing
-        /// has to branch on whether `messages` is present.
-        var conversation: [Message] {
-            if let messages, !messages.isEmpty { return messages }
-            return [
-                Message(
-                    id: id, from: from, subject: subject, date: date,
-                    snippet: snippet, internalDate: internalDate, recipient: recipient,
-                    unread: true, threadId: threadId, topicId: topicId)
-            ]
-        }
-
-        func keeping(_ members: [Message], preservingSummary: Bool = false) -> Item? {
-            guard let newest = members.max(by: { $0.internalDate < $1.internalDate }) else { return nil }
-            var result = self
-            result.messages = members.sorted { $0.internalDate < $1.internalDate }
-            result.threadId = newest.threadId ?? threadId
-            result.topicId = newest.topicId ?? topicId
-            if let parts = topicParts {
-                result.topicParts = parts.compactMap { part in part.keeping(members.filter { part.holds($0.id) }) }
-                if result.topicParts?.count == 1, let part = result.topicParts?.first {
-                    result.topicParts = nil
-                    result.displayGroupID = part.displayGroupID
-                    result.exchangeContext = part.exchangeContext
-                    result.summaryMessages = part.summaryMessages
-                }
-            }
-            result.id = newest.id
-            result.from = newest.from
-            result.subject = newest.subject
-            result.date = newest.date
-            result.snippet = newest.snippet
-            result.internalDate = newest.internalDate
-            if !preservingSummary, displayGroupID == "read-thread", !Set(ids).isSubset(of: Set(members.map(\.id))) {
-                result.displayGroupID = nil
-                result.threadReadVerified = false
-                result.summaryMessages = nil
-            }
-            return result
-        }
-
-        /// Every Gmail id this item stands for.
-        var ids: [String] { conversation.map(\.id) }
-
-        /// Does this item hold that message?
-        func holds(_ candidate: String) -> Bool {
-            !candidate.isEmpty && (id == candidate || messages?.contains { $0.id == candidate } == true)
-        }
-
-        var unreadCount: Int {
-            guard let messages, !messages.isEmpty else { return 1 }
-            return messages.filter(\.unread).count
-        }
-    }
-
-    /// A dispatched job's answer, waiting for a step to be spoken in.
-    struct Outcome: Sendable {
-        let jobId: UUID
-        let task: String
-        let text: String
-        /// `false` when the job is known not to have finished. `nil` means the prose in `text`
-        /// is the whole account of how it went — never that it worked.
-        let ok: Bool?
-        /// Whether the user is owed the substance of `text` or just the fact of it, as the model said
-        /// at handoff (`dispatch`'s `expects`). `nil` reads as `.answer`; see `shape`.
-        let expects: Shape?
-        /// The message this job was handed over about, so an answer can be served on it. Built from
-        /// this queue's own item, never by parsing `standingOnJSON`.
-        let about: About?
-        /// An answer to a request unrelated to the mail; it rides a step but is never about it.
-        var independent = false
-
-        /// The fields that name a message and let a write land on it. Not the `Item` itself: `snippet`
-        /// is content and `internalDate` is a cursor, and neither belongs in a referent.
-        struct About: Sendable {
-            let account: String
-            let id: String
-            let threadId: String
-            /// The sender, in whatever form `Item.from` holds it — this side does not split
-            /// the address off, and `presentedFields` says why.
-            let from: String
-            let subject: String
-        }
-
-        /// Whether a handed-off job owes the user an answer or a receipt.
-        enum Shape: String, Codable, Sendable {
-            case answer
-            case receipt
-        }
-
-        /// Which note this outcome gets. `nil` means `.answer`: an over-full receipt costs a sentence,
-        /// but a compressed answer is lost silently.
-        var shape: Shape { expects == .receipt ? .receipt : .answer }
-
-        /// Whether this answer is served on the message it was about rather than riding the next one:
-        /// it needs an answer shape and a referent.
-        var presents: Bool { shape == .answer && !(about?.id.isEmpty ?? true) }
-    }
-
-    /// What a step actually cost, for the tool event's OUTCOME column: did this leave the phone?
-    /// The shape of the answer goes in `detail`.
-    enum Served: String, Sendable {
-        /// Answered off memory or the cache. Nothing over the network.
-        case hit = "local_hit"
-        /// A network call was awaited in the foreground, so the user waited through it.
-        case live = "local_miss_live"
-        /// Returned the scope question. Nothing was built and no mail was served, so this
-        /// cannot be a `hit`: it would read as a message the user never heard.
-        case ask = "local_ask"
-        /// A stage built off pages fetched ahead of it, so the network call already happened. Its own
-        /// case so the row shows whether the prefetch earns its call.
-        case prefetched = "local_prefetch"
-    }
-
-    /// Where the queue is, for the chip.
-    struct Progress: Sendable, Equatable {
-        let account: String?
-        let position: Int
-        let queued: Int
-        let remaining: Int
-        let done: Bool
-        // Visual progress counts queue stops; message counts still drive traversal and actions.
-        var displayPosition: Int? = nil
-        var displayQueued: Int? = nil
-        var displayRemaining: Int? = nil
-    }
-
-    /// What the model asked for.
-    struct Input: Sendable {
-        var direction: String?
-        var restart = false
-        var stop = false
-        var scope: Scope?
-        /// Exact connected mailbox to activate. Omitting it continues the current mailbox.
-        var account: String? = nil
-        /// The `scope` string as it arrived, when this build does not know it. Kept apart from an absent
-        /// scope (`nil` means nobody has been asked yet) so `step` can tell the user what happened.
-        var rawScope: String?
-        var onboardingMailMode: String? = nil
-        /// The user answered no to the offer the previous step made. Undeclared in the schema
-        /// and asked for by the step's own note, like `onboarding_mail_mode`.
-        var offerDeclined = false
-        /// A dispatch handoff's advance. It must hand over an email: the job's answer rides the step
-        /// after it, and a tip here would strand the answer inside the lesson.
-        var defersCoaching = false
-    }
+    static let topUpAt = 12
+    static let refillTarget = 24
 
     // MARK: - State
 
@@ -485,32 +426,62 @@ actor LocalTriageQueue {
     /// Set when an important walk is built, so its first step says the top few as a list.
     /// Cleared as it is used.
     private var rankedPending = false
+    private var rankedOverview: FeedOverview?
     /// An automatic important-week opening checks the week's bands once before its first message.
     private var nothingImportantCheck = false
     /// The opening said there is nothing important and asked about cleanup; a plain next serves item 1.
     private var nothingImportantStanding = false
     private var running = false
-    /// Stage crossings replace `items`. Retain completed stages so voice navigation can cross
-    /// those otherwise destructive boundaries.
-    private struct NavigationStage {
-        var items: [Item]
-        let grouping: Bool
-        let topicGrouping: Bool
-        let adopted: Bool
-        let position: Int
-        let ordinalOffset: Int
-        let before: Int64?
-        let more: Bool
-        let total: Int
-        let mailboxUnreadAtStart: Int
-        let scope: Scope
-        let scopeUnsaid: Bool
-        let scopePlan: [Scope]
-        let stalled: Bool
-    }
     private var earlierStages: [NavigationStage] = []
     private var laterStages: [NavigationStage] = []
     private var navigationExcludedIDs: Set<String> = []
+    private var taskOwnedIDs: Set<String> = []
+    private var navigationSuppressedIDs: Set<String> { navigationExcludedIDs.union(taskOwnedIDs) }
+    private var taskResultVersions = Set<String>()
+    private var taskOwnershipScope = ""
+    private var suppressedTaskResult: UUID?
+
+    private func refreshTaskOwnership() async {
+        let snapshot = await MainActor.run { (Container.shared.backend().userId, ProfileRuntime.snapshot?.profileId) }
+        let store = await MainActor.run { Container.shared.dispatchJobs() }
+        let jobs = await store.history()
+        let held = outcomes + pausedOutcomes.values.flatMap { $0 }
+        let obsolete = await MainActor.run {
+            Set(held.filter { !store.shouldPresent($0.jobId, revision: $0.taskRevision) }.map(\.deliveryKey))
+        }
+        let current = await MainActor.run { (Container.shared.backend().userId, ProfileRuntime.snapshot?.profileId) }
+        guard snapshot == current else { return }
+        let scope = (snapshot.0 ?? "") + ":" + (snapshot.1 ?? "default")
+        if scope != taskOwnershipScope { taskResultVersions = []; taskOwnershipScope = scope }
+        taskOwnedIDs = Set(jobs.filter(\.ownsFeedSource).compactMap { $0.sourceSelection }.map {
+            Self.messageKey(account: $0.account, id: $0.messageID)
+        })
+        let pending = jobs.filter { $0.ownsFeedSource && $0.needsReview && $0.id != suppressedTaskResult }
+        let versions = Set(pending.map { $0.id.uuidString + ":" + String($0.taskRevision) })
+        for account in Array(pausedOutcomes.keys) {
+            pausedOutcomes[account]?.removeAll { $0.taskRevision != nil || obsolete.contains($0.deliveryKey) }
+        }
+        outcomes.removeAll { outcome in
+            obsolete.contains(outcome.deliveryKey)
+                || (outcome.taskRevision != nil && !versions.contains(outcome.deliveryKey))
+        }
+        for job in pending.sorted(by: { ($0.completedAt ?? .distantPast) < ($1.completedAt ?? .distantPast) }) {
+            let version = job.id.uuidString + ":" + String(job.taskRevision)
+            guard !taskResultVersions.contains(version), !outcomes.contains(where: { $0.jobId == job.id }),
+                  let origin = job.origin, let receipt = job.spokenReceipt else { continue }
+            outcomes.append(.init(jobId: job.id, task: job.task, text: receipt, ok: job.isDone,
+                expects: .answer, about: origin.about, taskRevision: job.taskRevision, taskState: job.state))
+        }
+    }
+
+    func parkTaskSource(_ job: DispatchJob, store: MailStore) async -> String? {
+        guard job.ownsFeedSource, let source = job.origin,
+              job.profileId == ProfileRuntime.snapshot?.profileId,
+              standingOn(messageId: source.messageID, account: source.account) else { return nil }
+        suppressedTaskResult = job.id
+        defer { suppressedTaskResult = nil }
+        return await step(.init(direction: "next", defersCoaching: true), store: store, dealtWith: false).output
+    }
     /// Dispatched jobs that have come back, oldest first. One is served per step and the
     /// cursor does not move for it — see `hold` and `step`.
     private var outcomes: [Outcome] = []
@@ -525,8 +496,71 @@ actor LocalTriageQueue {
         /// Whether the intercepted step may finish the cursor message. False for an answer-shaped
         /// dispatch, which must not mark an email read just because the user asked about it.
         let dealtWith: Bool
+        var jobId: UUID? = nil
+        var explicitSelection = false
+        var resumeCurrent = false
+        var selectedItem: Item? = nil
+
+        var item: Item {
+            if let selectedItem { return selectedItem }
+            return .init(account: about.account, id: messageId, threadId: threadId, from: about.from,
+                subject: about.subject, date: "", snippet: "Returned work", internalDate: 0, acted: nil)
+        }
     }
     private var actionOutcome: ActionOutcome?
+
+    func resultSelectionAccounts() async -> [String] { await mailAccounts() }
+
+    #if targetEnvironment(macCatalyst)
+    func selectPreparedEmail(_ selection: MailSelection, profileID: String?, openingStore: MailStore? = nil) async -> String? {
+        let gen = generation
+        let accounts = await mailAccounts()
+        guard generation == gen, ProfileRuntime.snapshot?.profileId == profileID,
+              queueBuildsInFlight == 0, !mailboxUpdateInFlight,
+              accounts.contains(where: { $0.caseInsensitiveCompare(selection.account) == .orderedSame }) else { return nil }
+        let snapshot = desktopSnapshot()
+        let rows = DesktopSessionFeed(mail: snapshot).rows
+        var candidates = desktopPreparedItems() + sectionState.prepared.values.flatMap { $0.stage.items }
+            + inboxAheadFirst(Self.refillTarget) + mailboxAheadItems.values.flatMap { $0 }
+        if !rows.contains(where: { $0.selection == selection }) {
+            guard let store = openingStore,
+                  await store.inboxIds(among: [selection.messageID], account: selection.account)?.contains(selection.messageID) == true else { return nil }
+            candidates = await store.messages(ids: [selection.messageID], account: selection.account).map(TriageMailSource.item)
+            guard gen == generation, ProfileRuntime.snapshot?.profileId == profileID, !mailboxUpdateInFlight else { return nil }
+        }
+        guard let item = candidates.first(where: {
+            $0.account.caseInsensitiveCompare(selection.account) == .orderedSame && $0.id == selection.messageID
+        }) else { return nil }
+        let sameCursor = queueCursorId == item.id && currentMailbox?.lowercased() == item.account.lowercased()
+        rankedOverview = nil
+        rankedPending = false
+        selectedSupplement = nil
+        desktopSelectionError = nil
+        actionOutcome = .init(about: .init(account: item.account, id: item.id, threadId: item.threadId,
+            from: item.from, subject: item.subject), messageId: item.id, threadId: item.threadId,
+            dealtWith: false, explicitSelection: true, resumeCurrent: !sameCursor, selectedItem: item)
+        return Self.json(["done": false, "selectedFromFeed": true, "account": item.account,
+            "item": Self.itemPayload(item, owned: accounts, decision: nil),
+            "note": "The user selected this feed item. It is now the current item. No email was changed. Wait for their request."])
+    }
+    #endif
+
+    /// An explicit user selection overlays the inbox cursor; it never moves that cursor.
+    func selectReturnedResult(_ outcome: Outcome, profileID: String?) -> String? {
+        guard ProfileRuntime.snapshot?.profileId == profileID, let about = outcome.about,
+              !about.id.isEmpty, !about.account.isEmpty,
+              ProfileRuntime.allowedMailAccounts([about.account]).contains(where: {
+                  $0.caseInsensitiveCompare(about.account) == .orderedSame
+              }) else { return nil }
+        let sameCursor = queueCursorId == about.id && currentMailbox?.lowercased() == about.account.lowercased()
+        #if targetEnvironment(macCatalyst)
+        selectedSupplement = nil
+        #endif
+        rankedOverview = nil
+        actionOutcome = ActionOutcome(about: about, messageId: about.id, threadId: about.threadId,
+            dealtWith: false, jobId: outcome.jobId, explicitSelection: true, resumeCurrent: !sameCursor)
+        return Self.json(Self.presentedFields(outcome, item: nil))
+    }
 
     struct ActionOutcomeResolution: Sendable, Equatable {
         let cursorId: String
@@ -538,6 +572,7 @@ actor LocalTriageQueue {
     /// The fetch in flight, so a second caller waits for it rather than skipping it; skipping lets a
     /// fast "next" find nothing fetched and report the queue finished.
     private var refillTask: Task<Bool, Never>?
+    private var runwayTask: Task<Void, Never>?
     /// Ids the user has finished with (acted on or skipped), against when. Survives rebuilds and calls
     /// so finished mail is not offered again; pruned by `dealtWithMaxAge` and `dealtWithCap`.
     private var dealtAt: [String: Double] = [:]
@@ -551,7 +586,14 @@ actor LocalTriageQueue {
     private var dispatchSweepIDs: Set<String> = []
     /// Which walk the state belongs to, bumped by everything that replaces or clears a queue, so a
     /// page in flight cannot append into or stall a newer queue.
-    private var generation = 0
+    private var generation = 0 {
+        didSet {
+            refillTask?.cancel()
+            refillTask = nil
+            runwayTask?.cancel()
+            runwayTask = nil
+        }
+    }
     /// Saved buffer and its cursor offsets; unchanged tails need only a cursor write.
     private var savedBuffer: (key: String, items: [Item], trimmedItems: Int, trimmedOrdinals: Int,
                               itemCount: Int, ordinalOffset: Int)?
@@ -575,11 +617,6 @@ actor LocalTriageQueue {
     /// The preparation body calls `stepWithoutWaitingForPreparation` so it never waits on itself.
     private var preparationTask: Task<Void, Never>?
     private var onboardingFlow: EmailOnboardingFlow?
-    private var onboardingMailModePending = false
-    private var onboardingMailModeResumeAdvance = false
-    private var onboardingMailModeReceipt: OnboardingMailModeReceipt?
-    private var onboardingPreferenceSaved: (@Sendable (OnboardingMailPreference) async -> Void)?
-    private var onboardingModeSaver: (@Sendable (String) async throws -> OnboardingMailModeReceipt)?
     private var onboardingItems: [String: EmailOnboardingItem] = [:]
     private var onboardingPreparation: Task<EmailOnboardingSelection, Never>?
     private var onboardingPrepared = false
@@ -608,10 +645,12 @@ actor LocalTriageQueue {
     private var calendarFeedDue = false
     /// The calendar stage's rest-of-today, started at session setup so the stage never waits on it.
     private var calendarAgendaPrefetch: Task<CalendarSearch.Result?, Never>?
+    private var calendarAgendaPrepared: CalendarSearch.Result?
     /// The events the last inlined calendar stage carried, for the Feed card.
     private(set) var inlinedCalendarEvents: [CalendarStore.Event] = []
     /// The Feed reaches Slack for the active profile; the sweep starts with the call.
     private var dynamicSlackFeed = false
+    private var slackFeedAvailable = false
     private var slackFeedPrefetch: Task<SlackQueueCache.Loaded?, Never>?
     /// The prefetch's answer once it has landed. Read by the important-Slack stage, which
     /// runs mid-walk and must never wait on the network to serve the next email.
@@ -634,12 +673,15 @@ actor LocalTriageQueue {
     private typealias InboxAhead = TriageQueueBuilder.InboxAhead
     private var inboxAheadTask: Task<Void, Never>?
     private var inboxAhead: InboxAhead?
+    private var inboxAheadScope: Scope?
     /// The other mailboxes of this profile being prepared on scratch queues — see `prefetchOtherMailboxes`.
     private var mailboxAheadTask: Task<Void, Never>?
     /// Lowercased mailboxes prepared ahead in this conversation; once per call is enough.
     private var mailboxesPreparedAhead: Set<String> = []
     /// Every other mailbox is prepared (or there is none), so a step need not look again this call.
     private var mailboxAheadSettled = false
+    private var mailboxAheadItems: [String: [Item]] = [:]
+    private var preparedMailboxPreview: [Item] = []
     /// Off on a scratch queue, which prepares one mailbox and must not prepare the others in turn.
     private var prefetchesOtherMailboxes = true
     /// Thread context carried by today's row, keyed by `threadKey`, so a page rebuilt from the cache
@@ -708,7 +750,7 @@ actor LocalTriageQueue {
 
     private func navigableItem(_ item: Item, scope: Scope, grouping: Bool) -> Item? {
         guard let retained = item.keeping(item.conversation.filter({ member in
-            !navigationExcludedIDs.contains(
+            !navigationSuppressedIDs.contains(
                 Self.messageKey(account: item.account, id: member.id))
                 && !pendingArchives.contains {
                     $0.matches(account: item.account, ids: [member.id], threadId: member.threadId ?? item.threadId)
@@ -719,6 +761,7 @@ actor LocalTriageQueue {
     }
 
     private func restoreNavigationStage(_ stage: NavigationStage) {
+        rankedOverview = nil
         savedBuffer = nil
         items = stage.items
         grouping = stage.grouping
@@ -749,6 +792,8 @@ actor LocalTriageQueue {
         generation &+= 1
         refillTask?.cancel()
         refillTask = nil
+        runwayTask?.cancel()
+        runwayTask = nil
     }
 
     private func clearStageNavigation() {
@@ -784,8 +829,8 @@ actor LocalTriageQueue {
     private func updateNavigationExclusions(
         for effect: GmailWriteEffect, ids: Set<String>
     ) -> (laterHeld: Set<String>, requeued: [Item]) {
-        let earlierHeld = Self.navigationIDs(in: earlierStages, for: effect, ids: ids)
-        let laterHeld = Self.navigationIDs(in: laterStages, for: effect, ids: ids)
+        let earlierHeld = TriageNavigation.navigationIDs(in: earlierStages, for: effect, ids: ids)
+        let laterHeld = TriageNavigation.navigationIDs(in: laterStages, for: effect, ids: ids)
         let affected = ids.union(earlierHeld).union(laterHeld)
         let keys = Set(affected.map { Self.messageKey(account: effect.account, id: $0) })
         var requeued: [Item] = []
@@ -793,93 +838,13 @@ actor LocalTriageQueue {
             navigationExcludedIDs.subtract(keys)
             // Requeued mail from behind the cursor belongs in the active continuation, not
             // both there and in its historical stage. Mail still ahead stays in that stage.
-            requeued = Self.takeNavigationItems(
+            requeued = TriageNavigation.takeNavigationItems(
                 &earlierStages, ids: earlierHeld, account: effect.account)
-            Self.restoreNavigationItems(&laterStages, ids: laterHeld, account: effect.account)
+            TriageNavigation.restoreNavigationItems(&laterStages, ids: laterHeld, account: effect.account)
         } else if effect.removesFromInbox { navigationExcludedIDs.formUnion(keys) }
-        Self.applyNavigationEffect(&earlierStages, effect: effect, ids: affected)
-        Self.applyNavigationEffect(&laterStages, effect: effect, ids: affected)
+        TriageNavigation.applyNavigationEffect(&earlierStages, effect: effect, ids: affected)
+        TriageNavigation.applyNavigationEffect(&laterStages, effect: effect, ids: affected)
         return (laterHeld, requeued)
-    }
-
-    private static func navigationIDs(
-        in stages: [NavigationStage], for effect: GmailWriteEffect, ids: Set<String>
-    ) -> Set<String> {
-        var held = Set<String>()
-        for stage in stages {
-            for item in stage.items
-            where item.account.caseInsensitiveCompare(effect.account) == .orderedSame {
-                if effect.scope == "thread", !effect.messageIdsComplete,
-                   let thread = effect.threadId {
-                    held.formUnion(item.conversation.filter { ($0.threadId ?? item.threadId) == thread }.map(\.id))
-                } else {
-                    held.formUnion(item.ids.filter { ids.contains($0) })
-                }
-            }
-        }
-        return held
-    }
-
-    private static func restoreNavigationItems(
-        _ stages: inout [NavigationStage], ids: Set<String>, account: String
-    ) {
-        guard !ids.isEmpty else { return }
-        for stageIndex in stages.indices {
-            for itemIndex in stages[stageIndex].items.indices where
-                stages[stageIndex].items[itemIndex].account.caseInsensitiveCompare(account) == .orderedSame
-                    && !Set(stages[stageIndex].items[itemIndex].ids).isDisjoint(with: ids) {
-                stages[stageIndex].items[itemIndex].acted = nil
-                stages[stageIndex].items[itemIndex].markedRead = false
-                stages[stageIndex].items[itemIndex].unresolvedContinuation = true
-            }
-        }
-    }
-
-    private static func takeNavigationItems(
-        _ stages: inout [NavigationStage], ids: Set<String>, account: String
-    ) -> [Item] {
-        guard !ids.isEmpty else { return [] }
-        var taken: [Item] = []
-        var seen = Set<String>()
-        for stageIndex in stages.indices {
-            stages[stageIndex].items = stages[stageIndex].items.compactMap { item in
-                guard item.account.caseInsensitiveCompare(account) == .orderedSame else {
-                    return item
-                }
-                if var restored = item.keeping(item.conversation.filter {
-                    ids.contains($0.id) && seen.insert($0.id).inserted
-                }) {
-                    restored.acted = nil
-                    restored.markedRead = false
-                    restored.unresolvedContinuation = true
-                    restored.coachingCounted = true
-                    taken.append(restored)
-                }
-                return item.keeping(item.conversation.filter { !ids.contains($0.id) })
-            }
-        }
-        return taken
-    }
-
-    private static func applyNavigationEffect(
-        _ stages: inout [NavigationStage], effect: GmailWriteEffect, ids: Set<String>
-    ) {
-        for stageIndex in stages.indices {
-            for itemIndex in stages[stageIndex].items.indices
-            where stages[stageIndex].items[itemIndex].account
-                .caseInsensitiveCompare(effect.account) == .orderedSame {
-                stages[stageIndex].items[itemIndex].messages =
-                    stages[stageIndex].items[itemIndex].conversation.map { member in
-                        var member = member
-                        if ids.contains(member.id) {
-                            member.queueWeight = member.queueWeight ?? (member.unread ? 1 : 0)
-                            if effect.removed.contains("UNREAD") { member.unread = false }
-                            if effect.added.contains("UNREAD") { member.unread = true }
-                        }
-                        return member
-                    }
-            }
-        }
     }
 
     private var pendingArchives: [PendingArchive] = []
@@ -917,16 +882,18 @@ actor LocalTriageQueue {
         dynamicSlackFeed: Bool = false,
         importantSlackStage: Bool = false,
         localCalendar: Bool,
+        feedSections: [FeedSection]? = nil,
         onboardingFlow: EmailOnboardingFlow? = nil,
         onboardingLoader: (@Sendable () async -> EmailOnboardingSelection)? = nil,
-        onboardingModeSaver: (@Sendable (String) async throws -> OnboardingMailModeReceipt)? = nil,
-        onboardingPreferenceSaved: (@Sendable (OnboardingMailPreference) async -> Void)? = nil,
         preparationChanged: (@Sendable () async -> Void)? = nil
     ) async {
         // App-open preparation owns the actor until its checkpoint is durable, so session setup waits
         // for the one already-running preparation task before installing its configuration.
         if let preparationTask { await preparationTask.value }
         self.liveFeatures = liveFeatures
+        #if targetEnvironment(macCatalyst)
+        selectedSupplement = nil
+        #endif
         self.preparationChanged = preparationChanged
         reconciliationLifetime &+= 1
         archiveStatusLoaded = false
@@ -937,23 +904,34 @@ actor LocalTriageQueue {
         self.localCoachingDelivery = localCoachingDelivery
         self.forceOnboardingFeedLesson = forceOnboardingFeedLesson
         self.sequentialFeed = sequentialFeed
+        cancelSectionPreparation()
+        sectionState.plan = sequentialFeed && onboardingFlow == nil ? feedSections : nil
+        sectionState.profileID = ProfileRuntime.snapshot?.profileId
+        sectionState.progressLoaded = false
+        sectionState.active = nil
+        sectionState.completed = []
+        sectionState.filter = nil
         feedEligible = sequentialFeed
         feedEmitted = false
         pageFeedPresented = false
         self.calendarFeedDue = calendarFeedDue
         calendarAgendaPrefetch?.cancel()
-        calendarAgendaPrefetch = calendarFeedDue && sequentialFeed
+        calendarAgendaPrepared = nil
+        calendarAgendaPrefetch = feedSectionLoader == nil && (sectionState.plan?.contains { $0.kind == .calendar && $0.enabled } ?? calendarFeedDue) && sequentialFeed
             ? Task {
                 let granted = GoogleAccountStore.all()
                     .filter { GoogleCredential.calendarScopes.allSatisfy($0.scopes.contains) }
                     .map(\.email)
-                return await CalendarSearch.feedAgenda(
+                let result = await CalendarSearch.feedAgenda(
                     accounts: ProfileRuntime.allowedMailAccounts(granted),
                     store: CalendarStore(database: Container.shared.localContext().dbPool))
+                if !Task.isCancelled { self.calendarAgendaPrepared = result }
+                return result
             }
             : nil
         inlinedCalendarEvents = []
-        self.dynamicSlackFeed = dynamicSlackFeed
+        self.slackFeedAvailable = dynamicSlackFeed
+        self.dynamicSlackFeed = dynamicSlackFeed && (sectionState.plan?.contains { $0.kind == .slack && $0.enabled } ?? true)
         self.importantSlackStage = importantSlackStage
         RealtimeLog.log("localTriage: important Slack stage \(importantSlackStage ? "on" : "off")")
         importantSlackServed = false
@@ -976,12 +954,8 @@ actor LocalTriageQueue {
             if self.onboardingFlow?.runId != onboardingFlow.runId {
                 await end()
                 self.onboardingFlow = onboardingFlow
-                self.onboardingMailModePending = onboardingFlow.mailModeChoice?.status == "pending"
-                self.onboardingModeSaver = onboardingModeSaver
                 onboardingResumeStep = onboardingFlow.resume == true ? OnboardingResume.step : 0
-                for seeded in onboardingFlow.seededItems
-                where (seeded.kind(in: onboardingFlow.config) != "welcome" || onboardingFlow.mailPreference == nil)
-                    && seeded.onboardingStep >= onboardingResumeStep {
+                for seeded in onboardingFlow.seededItems where seeded.onboardingStep >= onboardingResumeStep {
                     items.append(seeded.queueItem)
                     onboardingItems[seeded.id] = seeded
                 }
@@ -993,16 +967,6 @@ actor LocalTriageQueue {
                     let mail = await LocalOnboardingMail.prepare(flow: onboardingFlow, store: store)
                     guard let about = await about else { return mail }
                     return .init(items: mail.items + [about], failures: mail.failures)
-                }
-            }
-            self.onboardingModeSaver = onboardingModeSaver
-            self.onboardingPreferenceSaved = onboardingPreferenceSaved
-            if let preference = onboardingFlow.mailPreference {
-                self.onboardingFlow?.mailPreference = preference
-                self.onboardingFlow?.mailModeChoice = onboardingFlow.mailModeChoice
-                if running, position >= 1, position <= items.count, onboardingOnWelcome {
-                    onboardingMailModePending = false
-                    onboardingMailModeResumeAdvance = true
                 }
             }
             feedEligible = false
@@ -1058,6 +1022,7 @@ actor LocalTriageQueue {
         calendarFeedDue = false
         calendarAgendaPrefetch?.cancel()
         calendarAgendaPrefetch = nil
+        calendarAgendaPrepared = nil
         inlinedCalendarEvents = []
         dynamicSlackFeed = false
         importantSlackStage = false
@@ -1121,7 +1086,7 @@ actor LocalTriageQueue {
     /// a row written minutes ago. Modelled on `prefetchInboxStage`: one mailbox at a time, so the
     /// Gmail quota is shared with the walk in front of the user rather than contended for.
     private func prefetchOtherMailboxes(store: MailStore) {
-        guard prefetchesOtherMailboxes, !mailboxAheadSettled, running, position >= 1, onboardingFlow == nil,
+        guard sectionState.plan == nil, prefetchesOtherMailboxes, !mailboxAheadSettled, running, position >= 1, onboardingFlow == nil,
               !preparingDailySnapshot, mailboxAheadTask == nil else { return }
         let current = (activeAccount ?? snapshotAccount ?? items.first?.account)?.lowercased()
         let lifetime = reconciliationLifetime
@@ -1152,6 +1117,8 @@ actor LocalTriageQueue {
                   await mailAccounts().contains(where: { $0.lowercased() == mailbox.lowercased() })
             else { return }
             mailboxesPreparedAhead.insert(mailbox.lowercased())
+            mailboxAheadItems[mailbox.lowercased()] = await scratch.preparedMailboxPreview
+            await preparationChanged?()
             RealtimeLog.log(
                 "mailboxAhead: prepared \(mailbox) \(served?.rawValue ?? "nothing") in "
                     + String(format: "%.0f", Date().timeIntervalSince(started) * 1000) + "ms")
@@ -1170,6 +1137,7 @@ actor LocalTriageQueue {
         await loadDealtWith()
         guard let mailbox = await mailAccounts().first else { return nil }
         let result = await prepareSnapshot(for: mailbox, store: store)
+        preparedMailboxPreview = Array(items.dropFirst(max(0, position - 1)).prefix(Self.refillTarget))
         await end()
         return result.served
     }
@@ -1228,17 +1196,25 @@ actor LocalTriageQueue {
 
     /// Where the queue is, or nil when none is running. Read by the chip.
     var progress: Progress? {
-        guard running else { return nil }
+        guard !suppressesMailSelection else { return nil }
+        if let presented = actionOutcome {
+            return Progress(account: presented.about.account, position: 1, queued: 1, remaining: 1,
+                done: false, displayPosition: nil, displayQueued: nil, displayRemaining: nil,
+                messageId: presented.messageId, threadId: presented.threadId)
+        }
+        guard rankedOverview == nil, running else { return nil }
         return Progress(
-            account: activeAccount ?? snapshotAccount ?? items.first?.account,
+            account: items.indices.contains(position - 1) ? items[position - 1].account : activeAccount ?? snapshotAccount,
             position: messageOrdinal,
-            queued: items.reduce(0) { $0 + count($1) },
+            queued: ordinalOffset + items.reduce(0) { $0 + count($1) },
             remaining: items.dropFirst(max(0, position - 1)).reduce(0) { $0 + count($1) },
             done: position > items.count && !more,
             displayPosition: topicGrouping && scope == .unread ? position : nil,
             displayQueued: topicGrouping && scope == .unread ? items.count : nil,
             displayRemaining: topicGrouping && scope == .unread
-                ? items.dropFirst(max(0, position - 1)).count : nil
+                ? items.dropFirst(max(0, position - 1)).count : nil,
+            messageId: items.indices.contains(position - 1) ? items[position - 1].id : nil,
+            threadId: items.indices.contains(position - 1) ? items[position - 1].threadId : nil
         )
     }
 
@@ -1258,6 +1234,267 @@ actor LocalTriageQueue {
         }
     }
 
+    // MARK: - Configured feed sections
+
+    private typealias PreparedFeedSection = TriageFeedSections.Prepared
+    private typealias FeedProgress = TriageFeedSections.Progress
+    private var sectionState = TriageFeedSections()
+
+    func updateFeedSections(_ sections: [FeedSection], profileID: String, store: MailStore) {
+        guard sectionState.plan != nil, sectionState.profileID == profileID else { return }
+        sectionState.plan = sections
+        cancelSectionPreparation()
+        prepareFeedSections(store: store)
+        let slackEnabled = slackFeedAvailable && sections.contains { $0.kind == .slack && $0.enabled }
+        if !slackEnabled { slackFeedPrefetch?.cancel(); slackFeedPrefetch = nil; slackFeedPrefetched = nil }
+        if slackEnabled && !dynamicSlackFeed {
+            let scope = ProfileRuntime.snapshot
+            slackFeedPrefetch = Task {
+                let loaded = await SlackQueueRefresh.forFeed(scope: scope)
+                if !Task.isCancelled { self.slackFeedPrefetched = (scope?.profileId, loaded) }
+                return loaded
+            }
+        }
+        dynamicSlackFeed = slackEnabled
+        if !sections.contains(where: { $0.kind == .calendar && $0.enabled }) {
+            calendarAgendaPrefetch?.cancel(); calendarAgendaPrefetch = nil; calendarAgendaPrepared = nil
+        }
+    }
+
+    private func checkpointFeedProgress(store: MailStore) async {
+        guard let profileID = sectionState.profileID, store.database != nil else { return }
+        let page = sectionState.active?.isMail == true ? PreparedFeedSection(stage: navigationStage(), band: band,
+            score: beforeScore, beforeID: beforeID, preparedAt: Date()) : nil
+        let progress = FeedProgress(day: Self.localDay(), section: sectionState.active, page: page, completed: sectionState.completed)
+        do {
+            try await profileRows.saveFeedProgress(JSONEncoder().encode(progress),
+                userId: store.userId, profileId: profileID)
+        } catch { RealtimeLog.log("feed: could not save position — \(error.localizedDescription)") }
+    }
+
+    private func validPreparedMail(_ source: [Item], store: MailStore) async -> [Item]? {
+        var kept: [Item] = []
+        for item in source {
+            let inbox: Set<String>
+            if feedSectionLoader != nil { inbox = Set(item.ids) }
+            else if let found = await store.inboxIds(among: item.ids, account: item.account) { inbox = found }
+            else { return nil }
+            let excluded = gmailWalkDealtWith.union(navigationSuppressedIDs).union(dealtAt.keys)
+            if let valid = item.keeping(item.conversation.filter {
+                inbox.contains($0.id) && !excluded.contains(Self.messageKey(account: item.account, id: $0.id))
+            }) { kept.append(valid) }
+        }
+        return await Self.refreshFacts(kept, store: store)
+    }
+
+    private func restoreFeedProgress(store: MailStore) async -> Bool {
+        guard !sectionState.progressLoaded else { return false }
+        sectionState.progressLoaded = true
+        guard let profileID = sectionState.profileID, store.database != nil else { return false }
+        let token = sectionState.preparationID
+        do {
+            guard let data = try await profileRows.feedProgress(userId: store.userId, profileId: profileID),
+                  let saved = try? JSONDecoder().decode(FeedProgress.self, from: data), saved.day == Self.localDay(),
+                  let section = saved.section, let page = saved.page,
+                  token == sectionState.preparationID, sectionState.profileID == profileID,
+                  sectionState.plan?.contains(where: { $0.id == section.id && $0.enabled }) == true else { return false }
+            sectionState.active = section
+            sectionState.filter = section.kind
+            sectionState.completed = saved.completed
+            activeAccount = section.account
+            snapshotAccount = section.account
+            walkAccounts = await mailAccounts()
+            restoreNavigationStage(page.stage)
+            band = page.band; beforeScore = page.score; beforeID = page.beforeID
+            rankedPending = false; nothingImportantCheck = false
+            let tail = Array(items.dropFirst(max(0, position - 1)))
+            ordinalOffset += max(0, position - 1)
+            if let valid = await validPreparedMail(tail, store: store) { items = valid }
+            else { items = []; stalled = true; more = true }
+            position = items.isEmpty ? 0 : 1
+            prepareFeedSections(store: store)
+            maintainRunway(store: store)
+            return items.indices.contains(position - 1)
+        } catch {
+            RealtimeLog.log("feed: could not restore position — \(error.localizedDescription)")
+            return false
+        }
+    }
+
+    private func cancelSectionPreparation() { sectionState.cancelPreparation() }
+
+    private func refreshConfiguredSections() {
+        guard let runtime = ProfileRuntime.snapshot, runtime.profileId == sectionState.profileID,
+              let latest = runtime.feedSections, latest != sectionState.plan else { return }
+        sectionState.plan = latest
+        cancelSectionPreparation()
+    }
+
+    private var upcomingFeedSections: [FeedSection] { sectionState.upcoming }
+
+    private func prepareFeedSections(store: MailStore) {
+        guard sectionState.plan != nil, sectionState.preparation == nil else { return }
+        let pending = upcomingFeedSections.filter { $0.isMail && sectionState.prepared[$0.id] == nil }
+        guard !pending.isEmpty else { return }
+        let token = sectionState.preparationID
+        sectionState.preparation = Task { [weak self] in
+            guard let self else { return }
+            for section in pending {
+                guard !Task.isCancelled, await self.sectionState.preparationID == token else { return }
+                let page = await self.loadFeedSection(section, store: store)
+                guard !Task.isCancelled else { return }
+                await self.installPreparedSection(page, section: section, token: token)
+            }
+            await self.finishSectionPreparation(token: token)
+        }
+    }
+
+    private func installPreparedSection(_ page: PreparedFeedSection, section: FeedSection, token: UUID) async {
+        guard sectionState.preparationID == token, upcomingFeedSections.contains(where: { $0.id == section.id }) else { return }
+        sectionState.prepared[section.id] = page
+        await preparationChanged?()
+    }
+
+    private func finishSectionPreparation(token: UUID) {
+        if sectionState.preparationID == token { sectionState.preparation = nil }
+    }
+
+    func awaitFeedSectionPreparation() async { await sectionState.preparation?.value }
+
+    private func loadFeedSection(_ section: FeedSection, store: MailStore) async -> PreparedFeedSection {
+        if let pending = sectionState.loads[section.id] { return await pending.value }
+        let mailbox = section.account ?? ""
+        let scratch = LocalTriageQueue(liveFeatures: liveFeatures, mailAccounts: { [mailbox] },
+                                      feedSectionLoader: feedSectionLoader, unreadOpeningLoader: unreadOpeningLoader)
+        let task = Task { await scratch.prepareFeedSection(section, store: store) }
+        let token = sectionState.preparationID
+        sectionState.loads[section.id] = task
+        let result = await task.value
+        if token == sectionState.preparationID { sectionState.loads[section.id] = nil }
+        return result
+    }
+
+    private func prepareFeedSection(_ section: FeedSection, store: MailStore) async -> PreparedFeedSection {
+        if let feedSectionLoader {
+            let loaded = await feedSectionLoader(section)
+            let items = (loaded ?? []).filter { item in
+                item.account.caseInsensitiveCompare(section.account ?? "") == .orderedSame
+                    && (FeedSection.isImportant(band: item.importanceBand, received: item.internalDate) == (section.kind == .important))
+            }
+            return .init(stage: .init(items: items, grouping: false, topicGrouping: false, adopted: false,
+                position: items.isEmpty ? 0 : 1, ordinalOffset: 0, before: nil, more: loaded == nil,
+                total: items.count, mailboxUnreadAtStart: 0, scope: section.kind == .important ? .important : .all,
+                scopeUnsaid: false, scopePlan: [], stalled: loaded == nil), band: nil, score: nil, beforeID: nil, preparedAt: Date())
+        }
+        sectionState.filter = section.kind
+        prefetchesOtherMailboxes = false
+        preparingDailySnapshot = true
+        activeAccount = section.account
+        await loadDealtWith()
+        _ = await build(scope: section.kind == .important ? .important : .all, store: store)
+        for _ in 0..<Self.gmailPageBudget {
+            guard !Task.isCancelled, running, more, !stalled, items.count < Self.refillTarget else { break }
+            let count = items.count
+            _ = await refill(store: store)
+            if count == items.count { break }
+        }
+        return .init(stage: navigationStage(), band: band, score: beforeScore,
+                     beforeID: beforeID, preparedAt: Date())
+    }
+
+    private func nextFeedSection(store: MailStore, finishCurrent: Bool = true) async -> (output: String, served: Served) {
+        if finishCurrent, let active = sectionState.active { sectionState.completed.insert(active.id) }
+        sectionState.active = nil
+        actionOutcome = nil
+        cancelStageWork()
+        running = false
+        items = []
+        position = 0
+        more = false
+        stalled = false
+        refreshConfiguredSections()
+        while let next = upcomingFeedSections.first {
+            sectionState.active = next
+            sectionState.filter = next.isMail ? next.kind : nil
+            if next.isMail {
+                guard await mailAccounts().contains(where: { $0.caseInsensitiveCompare(next.account ?? "") == .orderedSame }) else {
+                    sectionState.completed.insert(next.id)
+                    sectionState.active = nil
+                    continue
+                }
+                let token = sectionState.preparationID
+                let profileID = sectionState.profileID
+                let ready = sectionState.prepared.removeValue(forKey: next.id)
+                let page: PreparedFeedSection
+                if let ready, Date().timeIntervalSince(ready.preparedAt) < Self.prefetchFreshness {
+                    page = ready
+                } else { page = await loadFeedSection(next, store: store) }
+                guard sectionState.plan != nil, sectionState.profileID == profileID, !Task.isCancelled
+                else { return (Self.json(["stopped": true]), .hit) }
+                if token != sectionState.preparationID {
+                    sectionState.active = nil
+                    return await nextFeedSection(store: store, finishCurrent: false)
+                }
+                activeAccount = next.account
+                snapshotAccount = next.account
+                walkAccounts = await mailAccounts()
+                clearStageNavigation()
+                restoreNavigationStage(page.stage)
+                band = page.band
+                beforeScore = page.score
+                beforeID = page.beforeID
+                rankedPending = false
+                nothingImportantCheck = false
+                nothingImportantStanding = false
+                if let valid = await validPreparedMail(items, store: store) { items = valid }
+                else { items = []; stalled = true; more = true }
+                position = items.isEmpty ? 0 : 1
+                prepareFeedSections(store: store)
+                maintainRunway(store: store)
+                if !items.isEmpty { return (await current(store: store), ready == nil ? .live : .prefetched) }
+                if more || stalled { return (gmailPending(stalled ? .retryUnavailable : .continuePaging), .live) }
+                running = false
+            } else if next.kind == .calendar {
+                prepareFeedSections(store: store)
+                var payload: [String: Any] = ["done": false, "interstitial": "page", "configuredSection": "calendar",
+                    "calendarDue": true, "note": "Your Calendar section is next. Summarize the remaining events today, then call triage_next to continue the configured feed. Do not ask whether to continue or claim the feed is finished."]
+                if calendarAgendaPrefetch == nil, feedSectionLoader == nil {
+                    let accounts = await mailAccounts()
+                    calendarAgendaPrepared = await CalendarSearch.feedAgenda(accounts: accounts,
+                        store: CalendarStore(database: store.database))
+                    let prepared = calendarAgendaPrepared
+                    calendarAgendaPrefetch = Task { prepared }
+                }
+                if let agenda = await inlineCalendarAgenda(waitForPreparation: true) { payload["calendarEvents"] = agenda }
+                return (Self.json(payload), .hit)
+            } else if next.kind == .slack, dynamicSlackFeed {
+                let loaded: SlackQueueCache.Loaded?
+                if let prepared = slackFeedPrefetched { loaded = prepared.loaded }
+                else { loaded = await slackFeedPrefetch?.value }
+                if let loaded, let queue = loaded.queue {
+                    await Container.shared.localSlack().prepareFeed(queue, profileKey: SlackQueueRefresh.profileKey(ProfileRuntime.snapshot))
+                    let first = await Container.shared.localSlack().step(direction: nil, restart: false, stop: false)
+                    if !first.closed, let step = try? JSONSerialization.jsonObject(with: Data(first.text.utf8)) as? [String: Any] {
+                        prepareFeedSections(store: store)
+                        return (Self.json(["done": false, "interstitial": "slack", "configuredSection": "slack", "slackStep": step,
+                            "note": "Now present your Slack section. Walk slack_triage_next until it closes, then call triage_next to continue the configured feed. Do not ask whether to start Slack."]), .hit)
+                    }
+                }
+                else {
+                    stalled = true
+                    return (Self.json(["done": false, "note": "Slack could not be loaded. This feed is not finished. Say so and offer to retry this section with triage_next."]), .hit)
+                }
+            }
+            sectionState.completed.insert(next.id)
+            sectionState.active = nil
+        }
+        sectionState.filter = nil
+        feedEmitted = true
+        return (Self.json(["done": true, "interstitial": "feed", "configuredSection": "complete", "calendarDue": false,
+            "note": "The enabled sections of this feed are finished. Do not claim the entire inbox is empty; disabled sections were not walked.",
+            "feedNote": "The configured feed is finished. Ask whether they need anything else."]), .hit)
+    }
+
     // MARK: - The tool
 
     /// One `triage_next` call. Never throws and always returns a string: a call without a
@@ -1275,19 +1512,93 @@ actor LocalTriageQueue {
     /// tail of today's durable snapshot. Keep the cached work, but number that tail from one.
     func openingStep(store: MailStore) async -> (output: String, served: Served) {
         if let preparationTask { await preparationTask.value }
-        return await synchronizedStep(Input(), store: store, startsNewSession: true)
+        let opened = await synchronizedStep(Input(), store: store, startsNewSession: true)
+        #if targetEnvironment(macCatalyst)
+        if let preferred = preferredDesktopOpening {
+            preferredDesktopOpening = nil
+            if let selection = preferred.row.selection,
+               let step = await selectPreparedEmail(selection, profileID: preferred.profileID, openingStore: store) { return (step, .hit) }
+            if preferred.row.selection == nil,
+               let selected = await selectPreparedSupplement(preferred.row, profileID: preferred.profileID),
+               let step = selected.selectionStep { return (step, .hit) }
+            desktopSelectionError = "The item you picked could not be loaded. Jo has started with the next available feed item."
+        }
+        #endif
+        return opened
     }
 
     private func stepWithoutWaitingForPreparation(
         _ input: Input, store: MailStore,
         startsNewSession: Bool = false, dealtWith finishesCurrent: Bool = true
     ) async -> (output: String, served: Served) {
+        await refreshTaskOwnership()
+        #if targetEnvironment(macCatalyst)
+        if selectedSupplement != nil {
+            selectedSupplement = nil
+            if !input.stop, !input.restart, input.account == nil, input.scope == nil, input.rawScope == nil,
+               running, items.indices.contains(position - 1) { return (await current(store: store), .hit) }
+        }
+        #endif
+        if let overview = rankedOverview {
+            let sameAccount = input.account == nil || input.account?.lowercased() == activeAccount?.lowercased()
+            if !input.stop, !input.restart, sameAccount,
+               input.scope == nil || input.scope == scope, input.rawScope == nil {
+                if startsNewSession || input.direction == "back" { return (overview.step, .hit) }
+                rankedOverview = nil
+                let output = await current(store: store)
+                await checkpoint(store: store)
+                return (output, .hit)
+            }
+            rankedOverview = nil
+        }
+        if let presented = actionOutcome, presented.explicitSelection {
+            actionOutcome = nil
+            if let selected = presented.selectedItem, presented.resumeCurrent,
+               !input.stop, !input.restart, input.direction != "back" {
+                let keys = Self.messageKeys([selected])
+                navigationExcludedIDs.formUnion(keys)
+                items = items.enumerated().compactMap { index, item in
+                    guard index >= position else { return item }
+                    return item.keeping(item.conversation.filter {
+                        !keys.contains(Self.messageKey(account: item.account, id: $0.id))
+                    })
+                }
+            }
+            if !input.stop, !input.restart, input.account == nil, input.scope == nil, input.rawScope == nil,
+               presented.resumeCurrent || input.direction == "back" {
+                if running, items.indices.contains(position - 1) { return (await current(store: store), .hit) }
+                if presented.selectedItem == nil {
+                    return (Self.json(["done": true, "resultSelectionEnded": true,
+                        "note": "Returned to the feed. No email is selected."]), .hit)
+                }
+            }
+        }
         if onboardingFlow != nil {
             return await onboardingStep(input, store: store, dealtWith: finishesCurrent,
                 opening: startsNewSession)
         }
-        if input.onboardingMailMode != nil {
-            return (Self.json(["note": "The onboarding preference is not active. No setting or queue position changed."]), .ask)
+        if sectionState.plan != nil, input.account == nil, input.scope == nil, input.rawScope == nil {
+            refreshConfiguredSections()
+            if input.restart {
+                sectionState.progressLoaded = true
+                cancelSectionPreparation()
+                sectionState.completed = []
+                sectionState.active = nil
+            }
+            if !input.stop, !input.restart, await restoreFeedProgress(store: store) {
+                return (await current(store: store), .hit)
+            }
+            if !input.stop, sectionState.active?.isMail != true || !running || (items.isEmpty && stalled) {
+                let result = await nextFeedSection(store: store, finishCurrent: !(items.isEmpty && stalled))
+                prepareFeedSections(store: store)
+                await checkpointFeedProgress(store: store)
+                return result
+            }
+        } else if input.account != nil || input.scope != nil || input.rawScope != nil {
+            sectionState.plan = nil
+            sectionState.active = nil
+            sectionState.filter = nil
+            cancelSectionPreparation()
         }
         if input.offerDeclined { noteOfferDeclined() }
         // The yes to the cleanup offer serves the first message rather than stepping past it.
@@ -1365,7 +1676,9 @@ actor LocalTriageQueue {
         mailboxSwitch = nil
         if !input.stop { await checkpoint(store: store) }
         // Behind the card, never in front of it: the other mailboxes' rows for a later switch.
-        prefetchOtherMailboxes(store: store)
+        if sectionState.plan != nil { prepareFeedSections(store: store) }
+        else { prefetchOtherMailboxes(store: store) }
+        maintainRunway(store: store)
         return result
     }
 
@@ -1386,7 +1699,6 @@ actor LocalTriageQueue {
         onboardingPrepared = true
         onboardingFailures = selection.failures
         for item in selection.items where onboardingItems[item.id] == nil && item.onboardingStep >= onboardingResumeStep {
-            if item.kind(in: onboardingFlow?.config) == "welcome", onboardingFlow?.mailPreference != nil { continue }
             onboardingItems[item.id] = item
             items.append(item.queueItem)
         }
@@ -1427,25 +1739,19 @@ actor LocalTriageQueue {
         let aboutQuestion = stage.about != nil && position == items.count
             ? config?.finish?.question ?? EmailOnboardingContract.question : nil
         if aboutQuestion != nil { onboardingCompletionPresented = true }
-        let note = onboardingMailModePending
-            ? config?.mailModeQuestion.map(EmailOnboardingContract.mailModeInstruction(question:)) ?? EmailOnboardingContract.mailModeNote
-            : stage.about.map { EmailOnboardingContract.aboutInstruction($0, question: aboutQuestion) } ?? stage.note(config: config)
+        let note = stage.about.map { EmailOnboardingContract.aboutInstruction($0, question: aboutQuestion) } ?? stage.note(config: config)
         // `kind` is what the phone reads to answer a stage itself; see `tryOnboardingAnswer`.
-        let kind = onboardingMailModePending ? "mail_mode" : stage.kind(in: config)
+        let kind = stage.kind(in: config)
         var payload: [String: Any] = ["done": false, "position": position,
             "onboarding": ["step": config == nil ? stage.onboardingStep : position, "kind": kind, "note": note], "note": note]
         // The handoff lines are recited by the phone, as the about step's script already is.
-        if onboardingMailModePending {
-            // The receipt is a full sentence: "Draft saved." was dropped as a repeated receipt.
-            let receipt = config?.steps.first { $0.kind == "welcome" }?.receipt ?? EmailOnboardingContract.welcomeDraftReceipt
-            payload["script"] = receipt + " " + (config?.mailModeQuestion ?? EmailOnboardingContract.mailModeQuestion)
-        } else if stage.kind(in: config) == "welcome" {
+        if stage.kind(in: config) == "welcome" {
             payload["script"] = config?.step(stage.onboardingStep)?.line ?? EmailOnboardingContract.welcomeLine
         }
         // A beat has a placeholder item so the cursor can stand on it; it is never shown as mail.
         if let about = stage.about {
             payload["about"] = ["items": about.items]
-            if let aboutQuestion, !onboardingMailModePending {
+            if let aboutQuestion {
                 payload["script"] = EmailOnboardingContract.aboutScript(about, question: aboutQuestion)
             }
         } else if stage.kind(in: config) != "beat" {
@@ -1472,52 +1778,6 @@ actor LocalTriageQueue {
             await end()
             return (Self.json(["stopped": true, "note": "Onboarding has stopped."]), .hit)
         }
-        if let mode = input.onboardingMailMode {
-            guard ["drafts", "send", "skip"].contains(mode) else {
-                return (Self.json(["onboarding": ["step": 1], "note": "Choose send or drafts explicitly; yes/no is ambiguous. Nothing was saved."]), .ask)
-            }
-            let alreadyAdvanced = onboardingMailModeReceipt != nil && !onboardingMailModeResumeAdvance
-            guard onboardingMailModePending || alreadyAdvanced || onboardingMailModeResumeAdvance,
-                  let flow = onboardingFlow else {
-                return (Self.json(["onboarding": ["step": 1], "note": "The preference question is not pending. Nothing was saved or advanced."]), .ask)
-            }
-            let runId = flow.runId
-            let preferenceSaved = onboardingPreferenceSaved
-            do {
-                let receipt: OnboardingMailModeReceipt
-                if let onboardingModeSaver { receipt = try await onboardingModeSaver(mode) }
-                else { receipt = try EmailOnboardingContract.saveMailMode(flow: flow, mode: mode) }
-                guard receipt.mailPreference.account == flow.mailModeChoice?.account else { throw URLError(.cannotParseResponse) }
-                // Saving belongs to the signed-in owner even if this call has ended.
-                await preferenceSaved?(receipt.mailPreference)
-                guard onboardingFlow?.runId == runId else { return (Self.json(["stopped": true]), .hit) }
-                onboardingMailModeReceipt = receipt
-                onboardingMailModePending = false
-                onboardingMailModeResumeAdvance = false
-                if alreadyAdvanced {
-                    return (mailModeOutput(receipt, output: onboardingCompletionPresented
-                        ? Self.json(["onboarding": onboardingFinishStage]) : onboardingCurrent()), .hit)
-                }
-                await prepareOnboardingTail()
-                guard onboardingFlow?.runId == runId else { return (Self.json(["stopped": true]), .hit) }
-                onboardingMailModeResumeAdvance = false
-                let next = await advance(Input(), store: store, dealtWith: dealtWith)
-                return (mailModeOutput(receipt, output: next.0), next.1)
-            } catch {
-                guard onboardingFlow?.runId == runId else { return (Self.json(["stopped": true]), .hit) }
-                RealtimeLog.log("onboarding: preference save failed — \(error)")
-                return (Self.json(["onboarding": ["step": 1], "note": "I couldn’t confirm the preference was saved. Please try that choice again. " + EmailOnboardingContract.mailModeNote]), .ask)
-            }
-        }
-        if onboardingMailModeResumeAdvance {
-            let runId = onboardingFlow?.runId
-            await prepareOnboardingTail()
-            guard onboardingFlow?.runId == runId, runId != nil else { return (Self.json(["stopped": true]), .hit) }
-            onboardingMailModeResumeAdvance = false
-            if running, onboardingOnWelcome {
-                return await advance(Input(), store: store, dealtWith: dealtWith)
-            }
-        }
         if onboardingCompletionPresented {
             let seen = items
             await end()
@@ -1531,17 +1791,10 @@ actor LocalTriageQueue {
             running = true
             position = 1
             total = items.count
-            if items.isEmpty { return (await close(), .hit) }
+            if items.isEmpty { return (await close(store: store), .hit) }
             return (onboardingCurrent(), .hit)
         }
         if opening || input.direction == "back" { return (onboardingCurrent(), .hit) }
-        if onboardingMailModePending { return (onboardingCurrent(), .hit) }
-        if let flow = onboardingFlow, flow.mailModeChoice != nil, flow.mailPreference == nil,
-           onboardingMailModeReceipt == nil, onboardingOnWelcome {
-            onboardingMailModePending = true
-            OnboardingResume.asked(runId: flow.runId)
-            return (onboardingCurrent(), .hit)
-        }
         await prepareOnboardingTail()
         guard onboardingFlow != nil else { return (Self.json(["stopped": true]), .hit) }
         return await advance(input, store: store, dealtWith: dealtWith)
@@ -1553,15 +1806,6 @@ actor LocalTriageQueue {
         let firstMail = steps.firstIndex { ["important", "cleanup"].contains($0.kind) }.map { $0 + 1 } ?? .max
         let firstSeeded = items.first.flatMap { onboardingItems[$0.id]?.onboardingStep } ?? .max
         return firstMail < firstSeeded
-    }
-
-    private func mailModeOutput(_ receipt: OnboardingMailModeReceipt, output: String) -> String {
-        guard var payload = try? JSONSerialization.jsonObject(with: Data(output.utf8)) as? [String: Any],
-              let data = try? JSONEncoder().encode(receipt.mailPreference),
-              let preference = try? JSONSerialization.jsonObject(with: data) else { return output }
-        // No spoken receipt: Live's own acknowledgement of their answer already says it.
-        payload["mailPreference"] = preference
-        return Self.json(payload)
     }
 
     private func performStep(
@@ -1964,7 +2208,11 @@ actor LocalTriageQueue {
             await discardToday(store: store)
             return
         }
-        guard onboardingFlow == nil else { return }
+        if sectionState.plan != nil {
+            await checkpointFeedProgress(store: store)
+            return
+        }
+        guard onboardingFlow == nil, sectionState.filter == nil else { return }
         guard let database = store.database else { return }
         let connectedAccounts = await queueAccounts()
         if snapshotAccount == nil {
@@ -2089,9 +2337,10 @@ actor LocalTriageQueue {
     ) async -> (String, Served) {
         queueBuildsInFlight += 1
         defer { queueBuildsInFlight -= 1 }
-        let ahead = await takeInboxAhead(crossing: asked == .all && crossedFromScope != nil)
+        let ahead = await takeInboxAhead(crossing: asked == inboxAheadScope && crossedFromScope != nil)
         scope = asked
-        rankedPending = asked == .important && crossedFromScope == nil
+        rankedOverview = nil
+        rankedPending = sectionState.filter == nil && asked == .important && crossedFromScope == nil
         nothingImportantCheck = rankedPending
         nothingImportantStanding = false
         presentedTopicKeys = []
@@ -2188,6 +2437,7 @@ actor LocalTriageQueue {
                 "empty": true,
                 "note": empty,
             ]
+            if sectionState.plan != nil { return await nextFeedSection(store: store) }
             return (await mailboxHandoffOrFeed(payload, trigger: "empty opening"), served)
         }
 
@@ -2213,28 +2463,27 @@ actor LocalTriageQueue {
     /// Fetch the `all` stage behind unread's last few messages, only once `more` is false so it never
     /// shares the wire with a top-up. The unread re-check at the crossing stays live to catch new mail.
     private func prefetchInboxStage(store: MailStore) {
-        // A stale fetch is fetched again rather than left for the crossing to drop.
-        guard scope == .unread, !more, nextScopeInPlan() == .all, !preparingDailySnapshot,
-              items.count - position < Self.topUpAt, inboxAheadTask == nil,
+        guard sectionState.plan == nil, !more, let next = nextScopeInPlan(), next != .important,
+              !preparingDailySnapshot, items.count - position < Self.topUpAt, inboxAheadTask == nil,
               inboxAhead.map({ !Self.isFresh($0.at) }) ?? true
         else { return }
         let gen = generation
-        RealtimeLog.log("localTriage: prefetching all behind unread")
-        inboxAheadTask = Task { [weak self] in await self?.fetchInboxAhead(generation: gen, store: store) }
+        inboxAheadScope = next
+        inboxAheadTask = Task { [weak self] in await self?.fetchInboxAhead(generation: gen, scope: next, store: store) }
     }
 
-    private func fetchInboxAhead(generation gen: Int, store: MailStore) async {
+    private func fetchInboxAhead(generation gen: Int, scope next: Scope, store: MailStore) async {
         let started = Date()
         let accounts = await queueAccounts()
-        let counted = await count(store: store, scope: .all)
+        let counted = await count(store: store, scope: next)
         // Everything unread still holds will be dealt with by the crossing, so a page of only
         // that is a page `pageRun` would skip — keep going, as it would.
         let walked = Self.messageKeys(items).union(gmailWalkDealtWith)
-            .union(dispatchSweepIDs).union(navigationExcludedIDs)
-        let pages = await TriageQueueBuilder.inboxAheadPages(walked: walked, budget: Self.gmailPageBudget) { before in
-            await self.livePage(before: before, store: store, scope: .all)
+            .union(dispatchSweepIDs).union(navigationSuppressedIDs)
+        let pages = await TriageQueueBuilder.inboxAheadPages(walked: walked, budget: Self.gmailPageBudget, minimumItems: Self.refillTarget) { before in
+            await self.livePage(before: before, store: store, scope: next)
         }
-        guard gen == generation, scope == .unread else { return }
+        guard gen == generation, nextScopeInPlan() == next else { return }
         inboxAhead = InboxAhead(total: counted.total, accounts: accounts, pages: pages, at: Date())
         inboxAheadTask = nil
         RealtimeLog.log(
@@ -2249,9 +2498,17 @@ actor LocalTriageQueue {
 
     /// The prefetched stage's first messages that the crossing would actually serve.
     private func inboxAheadFirst(_ n: Int) -> [Item] {
-        guard case .success(let live, _, _)? = inboxAhead?.pages[nil] else { return [] }
+        guard let pages = inboxAhead?.pages else { return [] }
+        var before: Int64?
+        var live: [Item] = []
+        for _ in 0..<Self.gmailPageBudget {
+            guard case .success(let page, let more, _)? = pages[before] else { break }
+            live.append(contentsOf: page)
+            guard more, let next = TriageMailSource.watermark(page), next != before else { break }
+            before = next
+        }
         let walked = Self.messageKeys(items).union(gmailWalkDealtWith)
-            .union(dispatchSweepIDs).union(navigationExcludedIDs)
+            .union(dispatchSweepIDs).union(navigationSuppressedIDs)
         return Array(grouped(Self.gmailEligible(live, dealtWithThisWalk: walked)).prefix(n))
     }
 
@@ -2259,7 +2516,7 @@ actor LocalTriageQueue {
     /// Any other build drops it: it was fetched for this walk's crossing and no other.
     private func takeInboxAhead(crossing: Bool) async -> InboxAhead? {
         if crossing, let task = inboxAheadTask { await task.value }
-        defer { inboxAhead = nil; inboxAheadTask = nil }
+        defer { inboxAhead = nil; inboxAheadTask = nil; inboxAheadScope = nil }
         guard crossing, let ahead = inboxAhead, Self.isFresh(ahead.at),
               await queueAccounts() == ahead.accounts
         else { return nil }
@@ -2298,6 +2555,7 @@ actor LocalTriageQueue {
     /// Retire the walk's handles; in-flight reads may still update the account-scoped cache.
     private func releasePrefetch() {
         inboxAhead = nil
+        inboxAheadScope = nil
         inboxAheadTask = nil
         unreadArrivalsAhead = nil
     }
@@ -2323,7 +2581,8 @@ actor LocalTriageQueue {
         }
         // A second queue command means the user carried on without acting on the circled-back email.
         // Retire the marker; another held outcome below replaces it with its own referent.
-        if !goingBack, actionOutcome != nil {
+        let finishesCurrent = actionOutcome?.dealtWith ?? finishesCurrent
+        if actionOutcome != nil {
             actionOutcome = nil
             RealtimeLog.log("localTriage: outcome presentation skipped — resuming cursor")
         }
@@ -2332,12 +2591,12 @@ actor LocalTriageQueue {
         // advance: no coaching count, read mark or cursor move. Only the head, so FIFO holds; not on "back".
         if !goingBack, let waiting = outcomes.first, waiting.presents {
             _ = takeOneOutcome()
-            let mail = items.first { $0.id == waiting.about?.id }
+            let mail = items.first { $0.id == waiting.about?.id && $0.account.lowercased() == waiting.about?.account.lowercased() }
             if let about = waiting.about {
                 actionOutcome = ActionOutcome(
                     about: about,
                     messageId: about.id, threadId: about.threadId,
-                    dealtWith: finishesCurrent)
+                    dealtWith: finishesCurrent, jobId: waiting.jobId)
             }
             RealtimeLog.log(
                 "localTriage: outcome presented on its own message, cursor held at \(position)"
@@ -2384,6 +2643,10 @@ actor LocalTriageQueue {
             return (interstitial, .hit)
         }
 
+        if !goingBack, let active = sectionState.active, let plan = sectionState.plan,
+           !plan.contains(where: { $0.id == active.id && $0.enabled }) {
+            return await nextFeedSection(store: store)
+        }
         position = goingBack ? max(1, position - 1) : position + 1
 
         if !goingBack, position > items.count, crossToLaterStage() {
@@ -2438,19 +2701,11 @@ actor LocalTriageQueue {
                 // A refill or unread re-check above was awaited in front of this build too.
                 return (crossed.0, served == .live ? .live : crossed.1)
             }
-            return (await close(), served)
+            return (await close(store: store), served)
         }
 
         // Behind the answer the user is about to hear, so deliberately not `.live`: they waited for none of it.
-        // The last page landing can bring the stage's end close, so the look ahead is checked again then.
-        if more, items.count - position < Self.topUpAt, refillTask == nil {
-            Task { [weak self] in
-                guard let self else { return }
-                await self.refill(store: store)
-                await self.prefetchInboxStage(store: store)
-                await self.prefetchUnreadArrivals(store: store)
-            }
-        }
+        maintainRunway(store: store)
         prefetchInboxStage(store: store)
         prefetchUnreadArrivals(store: store)
 
@@ -2499,14 +2754,14 @@ actor LocalTriageQueue {
 
     /// A page, important-Slack or coaching checkpoint due between this message and the next, or nil.
     private func checkpointBetweenMessages(store: MailStore) async -> String? {
-        if sequentialFeed, mailRemainsAfterCurrent(),
+        if sectionState.plan == nil, sequentialFeed, mailRemainsAfterCurrent(),
            let page = await takeSequentialPageCheckpoint() {
             RealtimeLog.log("localTriage: page checkpoint after "
                 + "\(messageOrdinal) — cursor held; calendar="
                 + "\(page["calendarDue"] as? Bool == true)")
             return Self.json(page)
         }
-        if sequentialFeed, mailRemainsAfterCurrent(),
+        if sectionState.plan == nil, sequentialFeed, mailRemainsAfterCurrent(),
            let slack = await takeImportantSlackStage(store: store) {
             RealtimeLog.log("localTriage: important Slack after \(messageOrdinal) — cursor held")
             return Self.json(slack)
@@ -2531,12 +2786,40 @@ actor LocalTriageQueue {
         // A caller that waits on an in-flight page reports what that page cost, not `false`.
         if let inFlight = refillTask { return await inFlight.value }
         guard more else { return false }
+        let gen = generation
         let task = Task { [weak self] in await self?.fetchNextPage(store: store) ?? false }
         refillTask = task
         let live = await task.value
-        refillTask = nil
+        if generation == gen { refillTask = nil }
         return live
     }
+
+    private func maintainRunway(store: MailStore) {
+        guard running, !preparingDailySnapshot, onboardingFlow == nil,
+              items.count - max(0, position - 1) < Self.topUpAt, more,
+              !stalled, runwayTask == nil else { return }
+        let gen = generation
+        runwayTask = Task { [weak self] in
+            await self?.fillRunway(generation: gen, store: store)
+        }
+    }
+
+    private func fillRunway(generation gen: Int, store: MailStore) async {
+        defer { if generation == gen { runwayTask = nil } }
+        for _ in 0..<Self.gmailPageBudget {
+            guard !Task.isCancelled, gen == generation, running, more, !stalled,
+                  items.count - max(0, position - 1) < Self.refillTarget else { break }
+            let priorCount = items.count
+            _ = await refill(store: store)
+            guard gen == generation else { return }
+            if items.count == priorCount { break }
+        }
+        guard gen == generation else { return }
+        prefetchInboxStage(store: store)
+        prefetchUnreadArrivals(store: store)
+    }
+
+    func awaitRunway() async { await runwayTask?.value }
 
     private func appendPage(_ page: [Item]) {
         let frozen = topicGrouping ? max(position, (items.lastIndex {
@@ -2628,18 +2911,26 @@ actor LocalTriageQueue {
                 item.keeping(item.conversation.filter { seen.insert(Self.messageKey(account: item.account, id: $0.id)).inserted })
             }
             // `important` walks read mail, so a skip's read mark cannot retire it; the ledger must.
-            let finished = scope == .important ? gmailWalkDealtWith.union(dealtAt.keys) : gmailWalkDealtWith
+            let finished = (scope == .important || sectionState.filter != nil) ? gmailWalkDealtWith.union(dealtAt.keys) : gmailWalkDealtWith
             let eligible = Self.excludingSummarizedReadThreads(Self.gmailEligible(
                 fresh,
                 dealtWithThisWalk: finished.union(dispatchSweepIDs)
-                    .union(navigationExcludedIDs)), keys: summarizedReadThreads)
+                    .union(navigationSuppressedIDs)), keys: summarizedReadThreads)
             let dealt = fresh.count - eligible.count
             if dealt > 0 {
                 RealtimeLog.log(
                     "localTriage: \(dealt) of \(fresh.count) dealt with in this walk "
                         + "(\(scope.rawValue))")
             }
-            items.append(contentsOf: eligible)
+            if let sectionFilter = sectionState.filter {
+                for (account, candidates) in Dictionary(grouping: eligible, by: \.account) {
+                    guard let important = await store.importantFeedIDs(among: candidates.flatMap(\.ids), account: account)
+                    else { return (items, previousBefore, true, live, true) }
+                    items += candidates.compactMap { item in
+                        item.keeping(item.conversation.filter { important.contains($0.id) == (sectionFilter == .important) })
+                    }
+                }
+            } else { items.append(contentsOf: eligible) }
             if page.stalled { return (items, before, true, live, true) }
             if fresh.isEmpty, page.more, before == previousBefore,
                band == previousBand, beforeScore == previousScore, beforeID == previousID {
@@ -2649,12 +2940,13 @@ actor LocalTriageQueue {
                 return (items, before, page.more, live, false)
             }
         }
-        return (items, before, true, live, true)
+        return (items, before, true, live, sectionState.filter == nil)
     }
 
     // MARK: - Closing
 
-    private func close() async -> String {
+    private func close(store: MailStore) async -> String {
+        if sectionState.plan != nil { return await nextFeedSection(store: store).output }
         if onboardingFlow != nil {
             onboardingCompletionPresented = true
             running = false
@@ -2685,129 +2977,14 @@ actor LocalTriageQueue {
         return await mailboxHandoffOrFeed(payload, trigger: "queue exhaustion")
     }
 
-    /// Held answers that ran out of steps, for a close or a stop to carry. Empty in, empty out, so
-    /// both callers merge it unconditionally.
-    private static func farewell(_ outcomes: [Outcome]) -> [String: Any] {
-        guard !outcomes.isEmpty else { return [:] }
-        // Per entry, because a closing set can mix a sweep and a summary on the same last message.
-        let answers = outcomes.filter { $0.shape == .answer }
-        let items: [[String: Any]] = outcomes.map { o in
-            var item: [String: Any] = ["task": o.task, "outcome": o.text]
-            if o.ok == false { item["unresolved"] = true }
-            if o.shape == .answer { item["wantsTheAnswer"] = true }
-            if o.independent { item["unrelatedToMail"] = true }
-            return item
-        }
-
-        // Built by statement rather than as one expression: the `?:` chain was too slow for the
-        // Swift type-checker.
-        var note = outcomes.count == 1 ? "A job" : "\(outcomes.count) jobs"
-        note += " you handed off came back while they were going through their mail, and the "
-        note += "queue ended before there was a step to say it in. After the sentence above, "
-        note += "reconnect each result to its original request. For an item marked "
-        note += "`wantsTheAnswer`, say \"By the way, the background research you asked me "
-        note += "to do on [who it is about, by name] came back\"; for other work, "
-        note += "say \"By the way, the work you asked me to do on "
-        note += "[who it is about, by name] is finished\". Replace the bracketed words; never read them "
-        note += "aloud. For an item marked `unrelatedToMail`, instead say \"By the way,\", name what "
-        note += "they asked about and give the answer. "
-        // Name each job from its own outcome, not its task: the task names a document, and by now the
-        // mail is gone, so the outcome is the only thing carrying a name.
-        note += "**Each name comes from that item's own outcome, or from the sender of the "
-        note += "email it was about — not from its task**, which describes documents and "
-        note += "roles rather than naming anyone. Use the task's wording only when neither "
-        note += "gives you a name, and never a role when a name is there. "
-        note += "Then say how it went — every address it wrote to and whatever it "
-        note += "moved — and stop there. "
-        if outcomes.count > 1 {
-            note += "Several, so lead with one sentence saying how many and what they touched, "
-            note += "and let them ask: do NOT recite them one by one. "
-        }
-        // The one place the "do NOT recite" rule bends: a single answer-shaped entry is read out;
-        // several fall back to "let them ask".
-        if answers.count == 1 {
-            note += "**One of them is marked `wantsTheAnswer`** — that one was asked to find "
-            note += "something out, so give its answer rather than saying it finished, however "
-            note += "many sentences that takes. \"That summary is done\" is not an answer. "
-            note += "The rest, if any, stay a clause each."
-        } else if answers.count > 1 {
-            note += "**\(answers.count) of them are marked `wantsTheAnswer`** — each was asked "
-            note += "to find something out, so a status is not enough for any of them. Give "
-            note += "the first one's answer properly, say the others came back too and name "
-            note += "what each was about, and let them ask for those."
-        }
-
-        return ["dispatchOutcomes": items, "dispatchOutcomesNote": note]
-    }
-
-    /// What may be said when the walk lands on its last message; `closeClaim` belongs to the turn after.
-    private static func lastNote(scope: Scope, adopted: Bool = false) -> String {
-        let forbidden: String
-        let close: String
-        if adopted {
-            forbidden = "they are through the messages they asked for"
-            close = "\"Archived — that was the last one you asked for.\" Their inbox is NOT "
-                + "clear, empty, at zero or gone through — never say any of that, and do not "
-                + "state a mailbox count."
-        } else {
-            switch scope {
-            case .all:
-                forbidden = "they have been through their whole inbox"
-                close = "\"Archived — that was the last one, and that's your whole inbox "
-                    + "walked.\" Even then, do NOT say their inbox is clear, empty or at zero: "
-                    + "every message they did not act on is still sitting in it."
-            case .important:
-                forbidden = "their important mail is done"
-                close = "\"Archived — that was the last one, and that's your important mail "
-                    + "done.\" Even then, do NOT say their inbox is clear or at zero: this "
-                    + "queue only ever looked at what mattered from their past week, and the "
-                    + "rest of their inbox is exactly where it was."
-            case .unread:
-                forbidden = "their inbox is clear"
-                close = "\"Archived — that was the last one, and that's your inbox clear.\""
-            }
-        }
-        return "This is the LAST message in the queue, and IT IS NOT DEALT WITH YET — so the "
-            + "queue is NOT finished and you must not tell them it is. Do NOT say they are "
-            + "done, do NOT say \(forbidden), and do NOT sum the queue up: they are standing "
-            + "on a message that is still sitting in their inbox. Nothing else about THIS turn "
-            + "changes — handle this message exactly as you would any other step. What changes "
-            + "is the turn AFTER. There is no next message behind this one, so never say "
-            + "\"Next is …\" about it: it leaves them waiting for mail that does not exist. "
-            + "And WHEN THEY TELL YOU TO ARCHIVE, LABEL OR SPAM IT, THAT turn is the receipt "
-            + "and the close together, with the call inside it: \(close) Only say that if the "
-            + "write actually went and actually finished the message — a refusal, or a thread "
-            + "with members left behind, is not a close. None of that is a reason to call "
-            + "triage_next on THIS turn; `note` already says when the queue moves."
-    }
-
-    /// What may honestly be said about the mailbox at the end of this walk. Only `unread` may claim
-    /// the inbox is clear; every other scope leaves mail behind.
-    private static func closeClaim(scope: Scope, adopted: Bool = false) -> String {
-        // An adopted queue is the handful they named, so the only claim worth stating is the one that
-        // would be false.
-        if adopted {
-            return "This queue was only the messages they asked for, and it is finished. "
-                + "Their inbox is NOT clear, empty, at zero or gone through — never say any "
-                + "of that, and do not state a mailbox count."
-        }
-        guard !scope.meansInboxZero else {
-            return "That is their inbox clear — here it is true. Say it in one sentence."
-        }
-        let unit: String
-        switch scope {
-        case .all: unit = "their whole inbox"
-        case .important: unit = "their important mail"
-        case .unread: unit = "their unread"
-        }
-        return "They have been through \(unit). Say that in one sentence and NOTHING more — do "
-            + "NOT say their inbox is clear, empty or at zero, and do not imply they are "
-            + "finished with their mail. Everything outside \(unit) is exactly where it was."
-    }
-
     private func stop() -> String {
+        let hadConfiguredFeed = sectionState.plan != nil
+        sectionState.plan = nil
+        sectionState.active = nil
+        sectionState.filter = nil
+        cancelSectionPreparation()
         let hasMailboxSession = offeredAccount != nil || !pausedOutcomes.isEmpty
-        guard running || hasMailboxSession else {
+        guard running || hasMailboxSession || hadConfiguredFeed else {
             return Self.json([
                 "stopped": true,
                 "note": "No queue was running. Do not say you have stopped one.",
@@ -2843,12 +3020,14 @@ actor LocalTriageQueue {
             "stopped": true,
             "note": closing,
         ]
-        // Nothing served these and nothing is going to: the walk they were waiting on is over.
+        // Stopping closes the reader; pending results remain unread for recovery or the report watchdog.
         for waiting in pausedOutcomes.values { outcomes.append(contentsOf: waiting) }
         pausedOutcomes = [:]
         offeredAccount = nil
         completedAccounts = []
-        payload.merge(Self.farewell(takeOutcomes())) { a, _ in a }
+        if !outcomes.isEmpty {
+            payload["pendingResultNote"] = "Pending task results were not presented. They remain unread; do not claim they were delivered."
+        }
         return Self.json(payload)
     }
 
@@ -2867,14 +3046,20 @@ actor LocalTriageQueue {
     }
 
     func end(preservingMailboxState: Bool = false) async {
+        #if targetEnvironment(macCatalyst)
+        selectedSupplement = nil
+        #endif
+        rankedOverview = nil
+        sectionState.plan = nil
+        cancelSectionPreparation()
+        sectionState.active = nil
+        sectionState.filter = nil
+        sectionState.completed = []
+        sectionState.progressLoaded = false
+
         onboardingPreparation?.cancel()
         onboardingPreparation = nil
         onboardingFlow = nil
-        onboardingMailModePending = false
-        onboardingMailModeResumeAdvance = false
-        onboardingMailModeReceipt = nil
-        onboardingModeSaver = nil
-        onboardingPreferenceSaved = nil
         onboardingItems = [:]
         onboardingPrepared = false
         onboardingCompletionPresented = false
@@ -2921,6 +3106,7 @@ actor LocalTriageQueue {
             mailboxAheadTask?.cancel()
             mailboxAheadTask = nil
             mailboxesPreparedAhead = []
+            mailboxAheadItems = [:]
             mailboxAheadSettled = false
             // A profile switch or disconnect changes which inboxes this queue may walk, so the
             // selection must not outlive it.
@@ -3062,6 +3248,10 @@ actor LocalTriageQueue {
         pendingArchives.append(PendingArchive(id: pending.id, account: pending.account,
             messageId: pending.messageId, threadId: pending.isMessageScoped ? nil : pending.threadId ?? matched?.thread(for: pending.messageId),
             operation: pending.operation))
+        if let presented = actionOutcome,
+           pending.matches(account: presented.about.account, ids: [presented.messageId], threadId: presented.threadId) {
+            return presented.messageId
+        }
         guard running, items.indices.contains(position - 1) else { return nil }
         let item = items[position - 1]
         let selected = item.conversation.filter {
@@ -3215,6 +3405,9 @@ actor LocalTriageQueue {
                 }
             }
             guard effect.removesFromInbox else { continue }
+            // Also retire confirmed messages outside the loaded page. A prepared page can
+            // predate the provider receipt and must not reintroduce that handled work.
+            note(ids.map { Self.messageKey(account: effect.account, id: $0) })
             let currentIndex = position - 1
             let touchesCurrent = running && items.indices.contains(currentIndex) && matches(items[currentIndex])
             let verb = effect.isDeletion || effect.added.contains("TRASH") ? "trash_message"
@@ -3250,11 +3443,14 @@ actor LocalTriageQueue {
                         forgetDealtWith(remaining)
                         items.insert(remaining, at: index + 1)
                     }
-                    finished = completed.id
+                    if actionOutcome == nil { finished = completed.id }
                 } else if ids.isSuperset(of: original.ids) {
                     items[index].acted = verb
                 }
             }
+            if let presented = actionOutcome,
+               presented.about.account.caseInsensitiveCompare(effect.account) == .orderedSame,
+               ids.contains(presented.messageId) { finished = presented.messageId }
         }
         await checkpoint(store: store)
         return finished
@@ -3326,12 +3522,12 @@ actor LocalTriageQueue {
         return true
     }
 
-    /// Finish the circled-back email and return the live cursor id whose suspended advance is now owed;
-    /// nil for an ordinary off-cursor write. The cursor id is the callers' compare-and-step token.
+    /// Resolve the displayed result, retaining its identity until the caller compares and steps.
+    /// The suspended inbox cursor is resumed only by step, never by receipt bookkeeping.
     func resolveActionOutcome(
         id: String?, threadId: String?, allowUnscoped: Bool = false, as verb: String
     ) -> ActionOutcomeResolution? {
-        guard running, let presented = actionOutcome else { return nil }
+        guard let presented = actionOutcome, running || presented.explicitSelection else { return nil }
         let matches = if let id {
             id == presented.messageId
         } else if let threadId {
@@ -3339,19 +3535,18 @@ actor LocalTriageQueue {
         } else {
             allowUnscoped
         }
-        guard matches, let cursor = currentId else { return nil }
-
-        actionOutcome = nil
-        if let index = items.firstIndex(where: { $0.id == presented.messageId }),
+        guard matches else { return nil }
+        if let index = items.firstIndex(where: { $0.id == presented.messageId
+            && $0.account.caseInsensitiveCompare(presented.about.account) == .orderedSame }),
            items[index].acted == nil {
             items[index].acted = verb
         }
         RealtimeLog.log(
             "localTriage: outcome presentation resolved by \(verb)"
                 + (id == nil && threadId == nil ? " from the user's referent" : "")
-                + " — resuming \(cursor)")
+                + " — holding the selected result until the next step")
         return ActionOutcomeResolution(
-            cursorId: cursor, dealtWith: presented.dealtWith)
+            cursorId: presented.messageId, dealtWith: presented.dealtWith)
     }
 
     /// Everything archived, labelled or walked past recently. Gmail walks use `gmailWalkDealtWith`
@@ -3444,10 +3639,12 @@ actor LocalTriageQueue {
         return nil
     }
 
-    /// Every held answer, for a stop or a close: the walk is ending and there is no step left
-    /// to serve them one at a time.
+    /// Every held answer for the queue's completion presentation.
     private func takeOutcomes() -> [Outcome] {
         defer {
+            for outcome in outcomes {
+                if let revision = outcome.taskRevision { taskResultVersions.insert(outcome.jobId.uuidString + ":" + String(revision)) }
+            }
             served.append(contentsOf: outcomes.map(\.jobId))
             outcomes = []
         }
@@ -3459,6 +3656,7 @@ actor LocalTriageQueue {
     private func takeOneOutcome() -> Outcome? {
         guard !outcomes.isEmpty else { return nil }
         let landed = outcomes.removeFirst()
+        if let revision = landed.taskRevision { taskResultVersions.insert(landed.jobId.uuidString + ":" + String(revision)) }
         served.append(landed.jobId)
         return landed
     }
@@ -3471,12 +3669,19 @@ actor LocalTriageQueue {
     }
 
     /// The id of the message the user is standing on, or nil when no queue is running.
-    var currentId: String? {
+    var currentId: String? { suppressesMailSelection ? nil : actionOutcome?.messageId ?? (rankedOverview == nil ? queueCursorId : nil) }
+
+    private var queueCursorId: String? {
         guard running, position >= 1, position <= items.count else { return nil }
         return items[position - 1].id
     }
 
     func actionAccount(messageId: String?, threadId: String?, account: String?, store: MailStore? = nil) async -> String? {
+        if let presented = actionOutcome,
+           (messageId.map { presented.item.holds($0) } ?? threadId.map { presented.item.threadIDs.contains($0) } ?? false),
+           account == nil || account?.lowercased() == presented.about.account.lowercased() {
+            return presented.about.account
+        }
         let matches = items.filter { item in
             (account == nil || item.account.lowercased() == account?.lowercased())
                 && (messageId.map { item.holds($0) } ?? threadId.map { item.threadId == $0 } ?? false)
@@ -3498,7 +3703,12 @@ actor LocalTriageQueue {
     }
 
     func standingOn(messageId: String, account: String? = nil) -> Bool {
-        guard running, position >= 1, position <= items.count else { return false }
+        guard !suppressesMailSelection else { return false }
+        if let presented = actionOutcome {
+            return presented.item.holds(messageId)
+                && (account == nil || account?.lowercased() == presented.about.account.lowercased())
+        }
+        guard rankedOverview == nil, running, position >= 1, position <= items.count else { return false }
         return items[position - 1].holds(messageId)
             && (account == nil || items[position - 1].account.lowercased() == account?.lowercased())
     }
@@ -3549,8 +3759,14 @@ actor LocalTriageQueue {
     }
 
     var standingOnJSON: String? {
-        guard running, position >= 1, position <= items.count else { return nil }
-        let item = items[position - 1]
+        guard !suppressesMailSelection else { return nil }
+        if let presented = actionOutcome, presented.selectedItem == nil {
+            let about = presented.about
+            return Self.json(["account": about.account, "id": about.id, "threadId": about.threadId,
+                "from": about.from, "subject": about.subject])
+        }
+        guard let item = actionOutcome?.selectedItem ?? (rankedOverview == nil && running && items.indices.contains(position - 1)
+            ? items[position - 1] : nil) else { return nil }
         var dict: [String: Any] = [
             "account": item.account, "id": item.id, "threadId": item.threadId,
             "from": item.from, "subject": item.subject,
@@ -3569,7 +3785,9 @@ actor LocalTriageQueue {
     /// The message the user is standing on as an outcome referent, for in-process use; `standingOnJSON`
     /// is its twin that is relayed verbatim and must stay opaque text.
     var standingOnAbout: Outcome.About? {
-        guard running, position >= 1, position <= items.count else { return nil }
+        guard !suppressesMailSelection else { return nil }
+        if let presented = actionOutcome { return presented.about }
+        guard rankedOverview == nil, running, position >= 1, position <= items.count else { return nil }
         let item = items[position - 1]
         return Outcome.About(
             account: item.account, id: item.id, threadId: item.threadId,
@@ -3584,7 +3802,11 @@ actor LocalTriageQueue {
     /// Is the message the user is standing on part of this thread? A reply and a draft carry only
     /// `thread_id`, so this is the only way to match one.
     func standingOn(threadId: String, account: String? = nil) -> Bool {
-        guard running, position >= 1, position <= items.count else { return false }
+        guard !suppressesMailSelection else { return false }
+        if let presented = actionOutcome {
+            return presented.threadId == threadId && (account == nil || account?.lowercased() == presented.about.account.lowercased())
+        }
+        guard rankedOverview == nil, running, position >= 1, position <= items.count else { return false }
         return items[position - 1].threadId == threadId
             && (account == nil || items[position - 1].account.lowercased() == account?.lowercased())
     }
@@ -3622,12 +3844,12 @@ actor LocalTriageQueue {
         Self.draftRelayArguments(arguments, in: items)
     }
 
-    /// The Nate reply steered onto his thread as a draft, nil for any other write; see
+    /// The welcome-stage reply steered onto Nate's thread, nil for any other write; see
     /// `EmailOnboardingContract.welcomeReplyArguments`.
     func onboardingWelcomeReply(_ arguments: String) -> String? {
         guard let welcome = onboardingFlow?.welcome else { return nil }
         return EmailOnboardingContract.welcomeReplyArguments(
-            arguments, welcome: welcome, onWelcomeStage: onboardingOnWelcome && !onboardingMailModePending)
+            arguments, welcome: welcome, onWelcomeStage: onboardingOnWelcome)
     }
 
     static func draftRelayArguments(_ arguments: String, in items: [Item]) -> String {
@@ -3746,6 +3968,17 @@ actor LocalTriageQueue {
                 continue
             }
             guard running, !adopted else { return nil }
+            // A worker may already have published the provider-confirmed effect. Its
+            // source then disappears from candidates, so a second network read cannot
+            // be required to release the live cursor. Never release a newer selection.
+            if items.indices.contains(position - 1) {
+                let current = items[position - 1]
+                if current.acted == "archive_message",
+                   current.account.caseInsensitiveCompare(context.account) == .orderedSame,
+                   context.sourceThread == current.threadId {
+                    return current.id
+                }
+            }
             let queueGeneration = generation
             let revision = confirmedEffectsRevision
             let candidates = items.dropFirst(max(0, position - 1)).filter {
@@ -3869,7 +4102,9 @@ actor LocalTriageQueue {
     /// What the Live Activity's triage card draws, or nil when no queue is running. The denominator is
     /// the frozen `mailboxUnreadAtStart` (`.all` uses its own count); `max` stops "3 of 2".
     var standing: (position: Int, total: Int)? {
-        guard running, position >= 1, position <= items.count else { return nil }
+        guard !suppressesMailSelection else { return nil }
+        if actionOutcome != nil, !running { return (1, 1) }
+        guard rankedOverview == nil, running, position >= 1, position <= items.count else { return nil }
         if topicGrouping && scope == .unread {
             return (position: position, total: items.count)
         }
@@ -3881,125 +4116,6 @@ actor LocalTriageQueue {
         return (position: walked, total: max(counted, walked))
     }
 
-    // MARK: - The payload
-
-    /// A landed job's answer, merged onto the step it rides: before the next message and after any
-    /// email-action receipt, all from one result.
-    private static func outcomeFields(_ outcome: Outcome) -> [String: Any] {
-        [
-            "dispatchOutcome": [
-                "task": outcome.task,
-                "outcome": outcome.text,
-            ].merging(outcome.ok == false ? ["unresolved": true] : [:]) { a, _ in a },
-            "dispatchOutcomeNote": outcome.independent ? independentNote
-                : (outcome.shape == .receipt ? receiptNote : answerNote) + outcomeNaming,
-        ]
-    }
-
-    private static let independentNote = "Something the user asked earlier, unrelated to their "
-        + "email, has been answered. Use this order: FIRST, if this turn just acted on an email, "
-        + "acknowledge that action in a clause; SECOND, say \"By the way,\" name what they asked "
-        + "about in a few words, and give them the answer, as briefly as it allows; THIRD, read the "
-        + "message below out as normal, ending on what they want to do with it. If no email action "
-        + "happened this turn, begin at SECOND. Keep all of it in this one turn. The answer is not "
-        + "about the message below: \"the email\" and \"this one\" still mean the message. "
-
-    /// The note for a job that was asked to get work done.
-    private static let receiptNote = "Work they handed off earlier has come back. Use this "
-        + "order: FIRST, if this turn just acted on an email, acknowledge that action "
-        + "(\"That email was archived\", or the matching receipt); SECOND, use the task "
-        + "below to say \"By the way, the work you asked me to do on "
-        + "[who it is about, by name] is finished\" — replacing the bracketed words, never reading them "
-        + "aloud — and say how it went in one clause — **name who or what it was "
-        + "about**, the count it moved, every address it wrote *to*, whatever it came "
-        + "back asking; THIRD, read the message below out as normal. If no email "
-        + "action happened this turn, begin at SECOND. Keep all of it in this one "
-        + "turn. Do "
-        + "NOT drop the message to make room; and once you have said it, \"the "
-        + "email\" and \"this one\" mean the message, never the job. "
-
-    /// The note for a job that owes the user substance rather than a receipt. It names "that summary is
-    /// done" because reporting completion and dropping the answer is what models do; length is `current()`'s.
-    private static let answerNote = "A job they handed off earlier has come back, and it was "
-        + "asked to **find something out** — so the answer below is the substance of this "
-        + "turn, not a status to report. Use this order: FIRST, if this turn just acted on an "
-        + "email, acknowledge that action in a clause (\"That email was archived\"); SECOND, "
-        + "say \"By the way, the background research you asked me to "
-        + "do on [who it is about, by name] came back\" — replacing the bracketed "
-        + "words, never reading them aloud — and then **give them the answer — "
-        + "everything they asked for, however many sentences that takes**; THIRD, read the "
-        + "message below out as normal, ending on what they want to do with it. If no email "
-        + "action happened this turn, begin at SECOND. Keep all of it in this one turn. "
-        + "**\"That summary is done\" is not an answer.** They asked what something says, who "
-        + "someone is, or what was decided — that is read out, never reported, and if you "
-        + "find yourself saying the job finished you have dropped the thing they were waiting "
-        + "for. Do NOT drop the message below to make room; and once you have given the "
-        + "answer, \"the email\" and \"this one\" mean the message, never the job. "
-
-    /// An answer served on the message it was about, as a step of its own. Not `current()`: no
-    /// `position`, `note`, `last` or scope line, since the cursor has not moved.
-    /// - Parameter item: this queue's own copy, when the message is still in the buffer (only items
-    ///   ahead of the cursor are pruned). It carries the date, snippet and `acted` badge; the referent does not.
-    private static func presentedFields(
-        _ outcome: Outcome, item: Item?
-    ) -> [String: Any] {
-        let about = outcome.about
-        var mail: [String: Any] = [
-            "account": item?.account ?? about?.account ?? "",
-            "id": item?.id ?? about?.id ?? "",
-            "threadId": item?.threadId ?? about?.threadId ?? "",
-            // Raw, exactly as `current()` emits it, so a message sounds the same whichever step serves it.
-            "from": item?.from ?? about?.from ?? "",
-            "subject": item?.subject ?? about?.subject ?? "",
-        ]
-        if let item {
-            mail["date"] = item.date
-            mail["snippet"] = MailHeadersOnly.snippet(item.snippet)
-        }
-        // Normally absent: an answer-shaped handoff does not badge the message it was about.
-        if let acted = item?.acted { mail["alreadyDone"] = acted }
-        var payload: [String: Any] = [
-            "presentedForOutcome": true,
-            "item": mail,
-            "dispatchOutcomeNote": presentNote + outcomeNaming,
-        ]
-        var job: [String: Any] = ["task": outcome.task, "outcome": outcome.text]
-        if outcome.ok == false { job["unresolved"] = true }
-        payload["dispatchOutcome"] = job
-        return payload
-    }
-
-    /// The returned answer owns this turn; the next user response releases the suspended queue.
-    private static let presentNote = "A job they handed off earlier has come back. The message below is the email that job was about. "
-        + "For this turn only, present this answer as its own feed item. Say \"By the way, the background research you asked me to do on [who it is about, by name] came back\" "
-        + "— replacing the bracketed words, never reading them aloud — and give them everything they asked for, however many sentences that takes. "
-        + "\"That summary is done\" is not an answer. End \"Circling back to that email from [sender].\" Do not ask its question again; it was already asked and stays open. "
-        + "Use the sender below. Never say \"It's the email from …\"; do not re-read its body, announce another email, or repeat the preceding action receipt. "
-        + "Wait for the user. Do not call triage_next again in this turn. That applies to this turn only; do not repeat the answer on later turns. "
-        + "From here on \"the email\", \"this one\" and \"that message\" mean the message below. Pass message_id explicitly when you act on it, because the cursor is elsewhere. "
-        + "Their place in the queue is untouched — nothing was skipped to make room for this, and the next triage_next carries on from where they were. "
-
-    /// Naming the job, shared by both shapes. Keyed on where a name can be found (the outcome, then
-    /// `item.from`, then the task), because a task describes a document and renders as a role.
-    private static let outcomeNaming =
-        "**Never say \"dispatch job\", \"that job\", \"the job is done\", or \"the "
-        + "output of the background research\".** Name the original "
-        + "request in plain language. For research, call it \"the background research you "
-        + "asked me to do on [who it is about, by name]\"; for an action, call it \"the work you asked me "
-        + "to do on [who it is about, by name]\". Replace the bracketed words; never read them aloud. Never "
-        + "say \"that sender\" either. If all the task gives you is an address, say the "
-        + "name it stands for — billing@mail.northwind-books.com is \"Northwind Books\". "
-        + "**That subject is a name.** It is the person, company or thing the answer is "
-        + "actually about, and you take it from the answer below, or from the sender of "
-        + "the email the job was about — in that order. **The task is the last place to "
-        + "look, not the first.** It was spoken over the message, so it says \"this one\" "
-        + "and \"these\"; and it describes documents and roles rather than naming anyone, "
-        + "so a task about an application paraphrases to \"that candidate\" — which names "
-        + "nobody. Fall back to the task's own wording only when neither the answer nor "
-        + "the sender gives you a name. **Never a role or a category when a name is "
-        + "there**: \"that candidate\", \"the applicant\", \"the company\", \"that "
-        + "sender\" all name nobody."
-
     /// Attach the deterministic post-mail stages exactly once to an automatic walk. Empty coaching
     /// yields calendar directly; nil keeps the hosted eligibility gate for a failed or older plan mint.
     func terminalFeed(
@@ -4008,15 +4124,15 @@ actor LocalTriageQueue {
         guard feedEligible else { return Self.json(base) }
         let profileComplete = profileHandoff.canCompleteCurrent
         guard !feedEmitted || profileComplete else { return Self.json(base) }
-        guard !pageFeedPresented || profileComplete else { return Self.json(base) }
         let scope = ProfileRuntime.snapshot
         var slackLoaded: SlackQueueCache.Loaded?
         if dynamicSlackFeed {
-            slackLoaded = await slackFeedPrefetch?.value
-            let stale = slackLoaded.map {
-                Date().timeIntervalSince($0.generatedAt) >= SlackQueueRefresh.backgroundFreshness
-            } ?? true
-            if stale { slackLoaded = await SlackQueueRefresh.forFeed(scope: scope) }
+            // One prepared sweep belongs to this profile's call, even after a long tip or inbox walk.
+            if let prepared = slackFeedPrefetched, prepared.profileId == scope?.profileId {
+                slackLoaded = prepared.loaded
+            } else {
+                slackLoaded = await slackFeedPrefetch?.value
+            }
             guard ProfileRuntime.snapshot?.profileId == scope?.profileId else { return Self.json(base) }
         }
         let stagesPresented = feedEmitted || pageFeedPresented
@@ -4029,7 +4145,8 @@ actor LocalTriageQueue {
         let slackCount = await Container.shared.localSlack().unwalkedCount(slackLoaded?.queue)
         let slackDue = dynamicSlackFeed && slackCount > 0
             && CalendarFeedCadence.isDue(owners: SlackFeedCadence.owners(teams: slackTeams))
-        if slackDue {
+        if slackDue, let prepared = slackLoaded?.queue {
+            await Container.shared.localSlack().prepareFeed(prepared, profileKey: SlackQueueRefresh.profileKey(scope))
             payload["slackDue"] = true
             payload["slackTeams"] = slackTeams
         }
@@ -4043,7 +4160,7 @@ actor LocalTriageQueue {
             + "tool required by the answer. After its terminal answer or a decline, "
             + "continue the remaining stages. "
             + "Then, only when calendarDue is true, say exactly \"That's all in "
-            + "the emails, let's go through your calendar now.\" When calendarEvents is present it is the rest of today, already "
+            + "the emails, let's go through your calendar now.\" When calendarEvents or calendarAfterCoaching is present it is the rest of today, already "
             + "looked up: summarize it chronologically right after that line, in the same response, "
             + "and call no time or calendar tool. Otherwise start current_time and the "
             + "calendar lookup in that same response, before results arrive. Do not offer a "
@@ -4058,10 +4175,9 @@ actor LocalTriageQueue {
                 : "")
             + "Preserve the terminal completion instructions. " + FeedProfileHandoff.completionInstructions
         if !stagesPresented, let coaching = await takeFeedCoaching(page: false) { payload["coaching"] = coaching }
-        // Behind a tip the stage is a later turn, so it keeps its own lookup.
-        if payload["calendarDue"] as? Bool == true, payload["coaching"] == nil,
-           let agenda = await inlineCalendarAgenda() {
-            payload["calendarEvents"] = agenda
+        if payload["calendarDue"] as? Bool == true,
+           let agenda = await inlineCalendarAgenda(waitForPreparation: payload["coaching"] == nil) {
+            payload[payload["coaching"] == nil ? "calendarEvents" : "calendarAfterCoaching"] = agenda
         }
         // With no tip or calendar in between, Slack's first conversation rides in this same step,
         // so the mail close and the first Slack conversation are one turn.
@@ -4085,9 +4201,6 @@ actor LocalTriageQueue {
                 + (payload["slackStep"] == nil ? "" : " (first Slack step inline)"))
         return Self.json(payload)
     }
-
-    private static let liveSlackSentence = "Then the application moves straight on to Slack by itself: do not call "
-        + "slack_triage_next for it and ask nothing about Slack. "
 
     /// Important Slack between the important mail and the rest, once per profile per call, with the
     /// cursor held on the email being left. Nil until the prefetch lands, or when nothing is high.
@@ -4158,6 +4271,10 @@ actor LocalTriageQueue {
         offeredAccount = next
         var payload = base
         payload["account"] = current
+        payload["done"] = false
+        payload["mailboxDone"] = true
+        payload["interstitial"] = "mailbox_handoff"
+        payload["nextAccount"] = next
         let prior = (payload["note"] as? String).map { $0 + " " } ?? ""
         payload["note"] = prior
             + "Say they are done with the selected queue in \(current). Then ask exactly "
@@ -4167,21 +4284,6 @@ actor LocalTriageQueue {
             + "and do not treat a later ambiguous yes as approval."
         RealtimeLog.log("localTriage: \(current) complete — offering \(next)")
         return Self.json(payload)
-    }
-
-    /// The next lesson not already adopted, or `nil` once the plan is spent. The plan froze
-    /// at session setup, so a rule switched on since is skipped rather than offered again.
-    static func nextCoachingIndex(
-        in lessons: [FullDuplexBroker.CoachingLesson],
-        from position: Int,
-        adopted: (String) -> Bool = { StandingRule(rawValue: $0)?.isOn == true }
-    ) -> Int? {
-        var index = max(position, 0)
-        while index < lessons.count {
-            if !adopted(lessons[index].capability) { return index }
-            index += 1
-        }
-        return nil
     }
 
     private func nextCoachingLesson(
@@ -4281,7 +4383,7 @@ actor LocalTriageQueue {
                     + "answer or a decline, continue. "
                     + (calendarDue
                         ? "Then say exactly \"Let's pause the emails and go through your "
-                            + "calendar now.\" When calendarEvents is present it is the rest "
+                            + "calendar now.\" When calendarEvents or calendarAfterCoaching is present it is the rest "
                             + "of today, already looked up: summarize it right after that line "
                             + "and call no time or calendar tool. Otherwise start current_time "
                             + "and the calendar lookup in that same response before results "
@@ -4297,25 +4399,30 @@ actor LocalTriageQueue {
         if firstPage, let coaching = await takeFeedCoaching(page: true) {
             payload["coaching"] = coaching
         }
-        if calendarDue, payload["coaching"] == nil, let agenda = await inlineCalendarAgenda() {
-            payload["calendarEvents"] = agenda
+        if calendarDue, let agenda = await inlineCalendarAgenda(waitForPreparation: payload["coaching"] == nil) {
+            payload[payload["coaching"] == nil ? "calendarEvents" : "calendarAfterCoaching"] = agenda
         }
         // An empty checkpoint has no work to present; advance within the same action.
         guard calendarDue || payload["coaching"] != nil else { return nil }
         return payload
     }
 
+    /// Install a completed preparation for deterministic feed-transition tests.
+    func installCalendarPrefetch(_ result: CalendarSearch.Result?) {
+        calendarAgendaPrefetch?.cancel()
+        calendarAgendaPrepared = result
+        calendarAgendaPrefetch = Task { result }
+    }
+
     /// The prefetched agenda as the stage's `calendarEvents`, or nil when it could not be
     /// read — the stage then runs the model's own lookup.
-    private func inlineCalendarAgenda() async -> String? {
-        guard let agenda = await calendarAgendaPrefetch?.value else { return nil }
+    private func inlineCalendarAgenda(waitForPreparation: Bool) async -> String? {
+        // An invitation must not wait for the later calendar stage to finish preparing.
+        let prepared = waitForPreparation ? await calendarAgendaPrefetch?.value : calendarAgendaPrepared
+        guard let agenda = prepared, agenda.successful else { return nil }
         let remaining = CalendarSearch.remaining(agenda)
         inlinedCalendarEvents = remaining.events
         return CalendarSearch.formatted(remaining, query: "")
-    }
-
-    static func nextCoachingCheckpoint(handled: Int, last: Int) -> Int? {
-        handled / coachingEvery > last ? last + 1 : nil
     }
 
     /// Consume one deterministic lesson slot after each complete batch of twelve messages.
@@ -4396,162 +4503,8 @@ actor LocalTriageQueue {
         return ["queued": sameThread.count, "index": index, "continues": continues, "note": note]
     }
 
-    static func threadStanding(_ item: Item, scope: Scope) -> [String: Any]? {
-        if item.isTopicGroup {
-            return ["queued": item.ids.count, "note": "These emails from the same sender concern one specific matter across separate Gmail threads. Give ONE concise summary of the latest state and outstanding requests, using all selected messages and their conversation context. Open with who and what; do not enumerate repetitive updates. End with item.suggestedQuestion when supplied: ONE checked calendar slot for the whole cluster. Otherwise ask what to do with it; never invent a proactive suggestion. Later updates supersede earlier requests. Do not suggest separate actions for each email or use only the representative. Next leaves the entire group. For archive it, call archive_message with message_id set to item.archiveGroupId and the account; this archives all presented threads; an explicitly selected email targets only its thread. Replies and other writes require a specific member; ask which one if ambiguous. Never use the representative as an implicit reply target."]
-        }
-        let messages = item.conversation
-        let hasDraft = item.hasDraft ?? false
-        let pending = item.unresolvedContinuation == true
-        // A single selected message inside a longer Gmail thread still owes a summary of the
-        // conversation and its latest reply, so it needs a note.
-        let inLongerThread = (item.threadMessageCount ?? 1) > messages.count
-        guard messages.count > 1 || hasDraft || pending || inLongerThread else { return nil }
-        let unread = messages.filter(\.unread)
-        let read = messages.count - unread.count
-        let senders = Self.spokenSenders(unread)
-        let draft = hasDraft
-            ? " They already have an unsent draft on this conversation — say so before "
-                + "asking what to do with it."
-            : ""
-        guard messages.count > 1 else {
-            let continuation = pending
-                ? (unread.isEmpty
-                    ? "This message was already read but requeued for a decision. Do not present it as new mail."
-                    : "This message was requeued for a decision.")
-                : ""
-            let conversation = inLongerThread
-                ? "**Open with the mail, never with the fact that it is a conversation.** Say who "
-                    + "it is from and what it is about or wants first, in one or two sentences, "
-                    + "summarising the earlier messages and this latest reply together from the "
-                    + "thread context in this result. Only after that may you note it is part of "
-                    + "a conversation, and only if it helps. Never open with 'this is a thread', "
-                    + "never say how many messages it holds, and never name the thread instead of "
-                    + "summarising it. Read the thread only if that context is missing. "
-                : ""
-            return ["queued": 1, "unread": unread.count, "senders": Self.spokenSenders(messages),
-                    "note": (conversation + continuation + draft).trimmingCharacters(in: .whitespaces)]
-        }
-        if unread.isEmpty {
-            return [
-                "queued": messages.count, "unread": 0,
-                "senders": Self.spokenSenders(messages),
-                "note": "One conversation with \(messages.count) messages they have already read. "
-                    + "Summarise the selected messages once: what the conversation is about "
-                    + "and what the most recent message asks for. Do not present read messages as new."
-                    + draft,
-            ]
-        }
-        return [
-            "queued": messages.count,
-            "unread": unread.count,
-            "senders": senders,
-            "note": "One conversation with \(unread.count) new "
-                + "\(unread.count == 1 ? "message" : "messages"), from \(Self.spokenList(senders))"
-                + (read > 0
-                    ? ", plus \(read) \(read == 1 ? "message" : "messages") they have already read"
-                        + (scope == .all ? ", included in this inbox review" : ", carried only as context")
-                    : "")
-                + ". **Open with the mail, never with the fact that it is a conversation.** Say "
-                + "who it is from and what it is about or wants first. Summarise it ONCE: what "
-                + "it is about, what each new message says in a "
-                + "clause, and what the most recent one asks for. Do not read them out one at "
-                + "a time and do not repeat the subject for each. Never open with 'this is a "
-                + "thread' or lead with how many messages it holds. Never present a message "
-                + "marked read as new."
-                + (scope == .all ? " Summarise the selected read messages too." : " Read messages are context only.")
-                + draft,
-        ]
-    }
-
-    private static func spokenSenders(_ messages: [Item.Message]) -> [String] {
-        var seen = Set<String>()
-        return messages.map { spokenSender($0.from) }.filter { seen.insert($0.lowercased()).inserted }
-    }
-
-    /// "Marcus, Vivek and Jonathan" — a list as it is said rather than as it is punctuated.
-    private static func spokenList(_ names: [String]) -> String {
-        guard names.count > 1 else { return names.first ?? "" }
-        if names.count == 2 { return "\(names[0]) and \(names[1])" }
-        return names.dropLast().joined(separator: ", ") + " and " + (names.last ?? "")
-    }
-
-    /// Who a message is from, as a name to say.
-    static func spokenSender(_ raw: String) -> String {
-        let trimmed = raw.trimmingCharacters(in: .whitespaces)
-        guard let open = trimmed.firstIndex(of: "<") else { return trimmed }
-        let name = trimmed[trimmed.startIndex..<open]
-            .trimmingCharacters(in: CharacterSet(charactersIn: " \""))
-        return name.isEmpty ? trimmed : speakableName(name)
-    }
-
-    private static let nameSuffixes: Set<String> = ["inc", "llc", "ltd", "co", "corp", "jr", "sr", "ii", "iii",
-        "iv", "phd", "md", "esq", "gmbh", "plc", "llp", "lp", "pc", "ag", "sa"]
-
-    /// A directory-style "Last, First" display name as it is said: "First Last".
-    static func speakableName(_ display: String) -> String {
-        let parts = display.split(separator: ",", omittingEmptySubsequences: false)
-            .map { $0.trimmingCharacters(in: .whitespaces) }
-        guard parts.count == 2, !parts[0].isEmpty, !parts[1].isEmpty else { return display }
-        let last = parts[0].split(whereSeparator: \.isWhitespace).map(String.init)
-        let first = parts[1].split(whereSeparator: \.isWhitespace).map(String.init)
-        let isName = { (word: String) in
-            word.first?.isLetter == true && word.allSatisfy { $0.isLetter || "'.-".contains($0) }
-                && !nameSuffixes.contains(word.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: ".")))
-        }
-        guard last.count <= 2, first.count <= 2, (last + first).allSatisfy(isName) else { return display }
-        return (first + last).joined(separator: " ")
-    }
-
-    /// The most messages the opening list of an important walk names.
-    static let rankedMax = 5
-    static let nothingImportantScript =
-        "There's nothing important in your inbox right now. Want to do some cleanup?"
-
-    /// The chain's latest member, whose author `spokenIdentity` names.
-    static func latestAuthor(_ item: Item) -> (from: String, recipient: String?) {
-        let contextual = item.displayGroupID == "read-thread"
-            ? item.summaryMessages ?? [] : item.exchangeContext ?? []
-        let latest = (item.conversation + contextual)
-            .max(by: { $0.internalDate < $1.internalDate })
-        return (latest?.from ?? item.from, latest?.recipient ?? item.recipient)
-    }
-
-    static func spokenIdentity(_ item: Item, owned: [String] = []) -> String {
-        /// A name to say, or the bare address when the header carries no display name —
-        /// a placeholder there erases the only identity such a message has.
-        func speakable(_ raw: String, fallback: String) -> String {
-            let name = spokenSender(raw)
-            guard name.contains("@") else { return name }
-            return MailAddress.list(raw).first?.email ?? fallback
-        }
-        let (from, recipient) = Self.latestAuthor(item)
-        if Self.fromMe(from, accounts: [item.account] + owned),
-           let recipient, !recipient.isEmpty {
-            let parsed = MailAddress.list(recipient)
-            let named = parsed.map(\.name).filter { !$0.isEmpty && !$0.contains("@") }
-            let names: String
-            if parsed.count > 1, named.isEmpty {
-                names = "the recipients"
-            } else if named.count < parsed.count, !named.isEmpty {
-                names = Self.spokenList(named + ["other recipients"])
-            } else {
-                names = named.isEmpty
-                    ? speakable(recipient, fallback: "the recipient") : Self.spokenList(named)
-            }
-            return "Your message to \(names)"
-        }
-        return speakable(from, fallback: "the sender")
-    }
-
-    static func presentationMatches(_ captured: Item, current: Item) -> Bool {
-        captured.account.lowercased() == current.account.lowercased()
-            && captured.threadId == current.threadId && captured.ids == current.ids
-            && captured.acted == current.acted && captured.markedRead == current.markedRead
-            && captured.displayGroupID == current.displayGroupID
-    }
-
     private func current(includeOutcome: Bool = false, store: MailStore) async -> String {
+        maintainRunway(store: store)
         if onboardingFlow != nil {
             let output = onboardingCurrent()
             guard includeOutcome, let outcome = takeOneOutcome(),
@@ -4564,7 +4517,22 @@ actor LocalTriageQueue {
         splitPendingArchiveMembers()
         if let instead = await stepPastPendingArchives(store: store) { return instead }
         if let interstitial = await nothingImportantInterstitial(store: store) { return interstitial }
+#if targetEnvironment(macCatalyst)
+        if let overview = rankedOverview { return overview.step }
+        if !preparingDailySnapshot, let ranked = takeRankedList(owned: walkAccounts ?? []),
+           let overview = FeedOverview(payload: ["id": UUID().uuidString, "entries": ranked["ranked"] ?? []]) {
+            rankedOverview = overview
+            return overview.step
+        }
+#endif
         var item = items[position - 1]
+        if item.conversation.contains(where: { taskOwnedIDs.contains(Self.messageKey(account: item.account, id: $0.id)) }) {
+            guard let remaining = item.keeping(item.conversation.filter {
+                !taskOwnedIDs.contains(Self.messageKey(account: item.account, id: $0.id))
+            }) else { return await advance(.init(direction: "next"), store: store, dealtWith: false).0 }
+            items[position - 1] = remaining
+            item = remaining
+        }
         if topicGrouping, !preparingDailySnapshot { presentedTopicKeys.formUnion(Self.messageKeys([item])) }
         if onboardingExcludedThreads.contains("\(item.account):\(item.threadId)") {
             return await advance(Input(), store: store, dealtWith: false).0
@@ -4640,7 +4608,7 @@ actor LocalTriageQueue {
 
         // No `next` lookahead: nothing moves this cursor but `triage_next`, so the model would announce
         // the next message and then read it again. `nextScopeInPlan` matters: `last` closes the walk.
-        if position >= items.count, !more, nextScopeInPlan() == nil {
+        if sectionState.plan == nil, position >= items.count, !more, nextScopeInPlan() == nil {
             // A field, because the absence of `next` cannot mean "last": on the last message a model
             // following the "Next is …" template reads the placeholder aloud.
             payload["last"] = true
@@ -4719,7 +4687,7 @@ actor LocalTriageQueue {
                 retainStageBeforeCrossing()
                 return await build(scope: next, store: store, walking: scopePlan, crossedFromScope: scope).0
             }
-            return await close()
+            return await close(store: store)
         }
         return nil
     }
@@ -4741,77 +4709,6 @@ actor LocalTriageQueue {
             }
         }
         return nil
-    }
-
-    /// The `item` a step hands the model: the message, its conversation, and its topic members.
-    private static func itemPayload(
-        _ item: Item, owned: [String], decision: EmailCleanupDecision?
-    ) -> [String: Any] {
-        var itemPayload: [String: Any] = [
-            "account": item.account,
-            "id": item.id,
-            "threadId": item.threadId,
-            "from": item.from,
-            "subject": item.subject,
-            "date": item.date,
-            "snippet": MailHeadersOnly.snippet(item.snippet),
-            "fromMe": Self.fromMe(item.from, accounts: owned),
-        ]
-        // The step names who a sent message went to, so it never has to read one to say it.
-        if let recipient = item.recipient, !recipient.isEmpty { itemPayload["to"] = recipient }
-        itemPayload["exchangeId"] = item.displayGroupID
-        for (key, context) in [("summaryMessages", item.summaryMessages), ("exchangeContext", item.exchangeContext)] {
-            if let context, let data = try? JSONEncoder().encode(context),
-               let entries = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]] {
-                itemPayload[key] = zip(entries, context).map { entry, message in
-                    entry.merging(["fromMe": Self.fromMe(message.from, accounts: owned)]) { $1 }
-                }
-            }
-        }
-        if let acted = item.acted { itemPayload["alreadyDone"] = acted }
-        let conversation = item.conversation
-        if conversation.count > 1 {
-            itemPayload["messages"] = conversation.map { message in
-                var payload: [String: Any] = [
-                    "id": message.id,
-                    "threadId": message.threadId ?? item.threadId,
-                    "from": Self.spokenSender(message.from),
-                    "subject": message.subject,
-                    "date": message.date,
-                    "snippet": MailHeadersOnly.snippet(message.snippet),
-                    "unread": message.unread,
-                    "fromMe": Self.fromMe(message.from, accounts: owned),
-                ]
-                if let recipient = message.recipient, !recipient.isEmpty {
-                    payload["to"] = recipient
-                }
-                return payload
-            }
-        }
-        if item.isTopicGroup {
-            itemPayload["groupKind"] = "topic"
-            itemPayload["archiveGroupId"] = Self.topicSelectionID(item)
-            itemPayload["conversations"] = item.unwrappedTopics.map { part -> [String: Any] in
-                let context = part.summaryMessages ?? part.exchangeContext ?? []
-                return ["threadId": part.threadId, "exchangeId": part.displayGroupID ?? "",
-                    "messages": (part.conversation + context).map { member -> [String: Any] in
-                        ["id": member.id, "threadId": member.threadId ?? part.threadId,
-                         "from": Self.spokenSender(member.from), "subject": member.subject,
-                         "snippet": MailHeadersOnly.snippet(member.snippet), "unread": member.unread,
-                         "fromMe": Self.fromMe(member.from, accounts: owned)]
-                    }]
-            }
-        }
-        if item.hasDraft == true { itemPayload["hasDraft"] = true }
-        // Why this one is in front of them, only ever on the top band. A reason the model can say in
-        // passing, rather than a band label it would announce.
-        if let why = item.importanceWhy, !why.isEmpty { itemPayload["why"] = why }
-        if let decision {
-            itemPayload["senderInboxCount"] = decision.senderInboxCount
-        }
-        // Unconditional: a cleanup offer changes what to say about the item, not who it is from.
-        itemPayload["identity"] = Self.spokenIdentity(item, owned: owned)
-        return itemPayload
     }
 
     /// "What's most important?" is answered with a short list, then the first of it. The list is
@@ -4844,155 +4741,11 @@ actor LocalTriageQueue {
         return ranked
     }
 
-    /// How to put a Gmail-category cleanup offer for this item, in place of the ordinary summary.
-    private static func cleanupOfferNote(_ decision: EmailCleanupDecision) -> String {
-        var note = ""
-        note += "This cleanup comes from Gmail's own \(decision.category.rawValue) category, "
-        note += "not a local model, and it does not change queue order. Do not give the "
-        note += "ordinary summary or generic action question. "
-        if decision.action == .unsubscribe {
-            note += "Say this shape, substituting the sender display name and exact count: "
-            note += "\"You have "
-            note += decision.atLeast ? "at least [count]" : "[count]"
-            note += " promotional emails from [sender] in your inbox. I can unsubscribe you "
-            note += "from this sender and archive those messages. Should I go ahead and "
-            note += "do that? \(EmailCleanupPolicy.alternativeOfferSentence)\" "
-        } else if decision.category == .promotions {
-            note += "The available cleanup action is archive. Do not mention unsubscribe "
-            note += "availability, route safety, or verification. Say this shape: \"You have "
-            note += decision.atLeast ? "at least [count]" : "[count]"
-            note += " promotional emails from [sender] in your inbox. I can archive this "
-            note += "batch. Shall I do that? \(EmailCleanupPolicy.alternativeOfferSentence)\" "
-        } else {
-            note += "Say this shape: \"This looks like a purchase or receipt. You have "
-            note += decision.atLeast ? "at least [count]" : "[count]"
-            note += " purchase emails from [sender] in your inbox. I can archive this batch. "
-            note += "Shall I do that? \(EmailCleanupPolicy.alternativeOfferSentence)\" "
-        }
-        note += "Use cleanup.senderInboxCount for [count]. For [sender], use "
-        note += "cleanup.senderDisplayName exactly. The first sender reference must be that "
-        note += "actual name and must never be 'this sender'; only the later reference may "
-        note += "say 'this sender'. Offer that one proactive recommendation, mention the "
-        note += "alternative from the sentence above, and wait. Do not list every action. "
-        note += (decision.action == .unsubscribe
-            ? "Neither action has run. " : "Nothing has run. ")
-        note += "Only an explicit yes to this immediately preceding "
-        note += "offer for this item and account authorizes cleanup. On approval call dispatch "
-        note += "exactly once with cleanup.dispatch.task, cleanup.dispatch.account, "
-        note += "cleanup.dispatch.expects and cleanup.dispatch.facts. Never call "
-        note += "unsubscribe_sender or modify_matching inline, and do not wait for the "
-        note += "background result; follow dispatch's queue advance. A topic change, "
-        note += "interruption, bare acknowledgement, silence or ambiguous answer does not "
-        note += "authorize cleanup. If they ask who the sender is, how many there are, or "
-        note += "what the offer means, answer from this item and cleanup, repeat the same "
-        note += "cleanup question, and wait; do not call triage_next. That repeated offer is "
-        note += "the new immediate approval context. A no or skip calls triage_next "
-        note += "without a write. On an answered no — not a skip, a topic change or an "
-        note += "interruption — set offer_declined true on that triage_next, so this "
-        note += "sender is not offered the same cleanup again in this call. "
-        note += EmailCleanupPolicy.alternativeActionGuidance
-        return note
-    }
-
-    /// How to summarize an ordinary item and what to ask after it.
-    private static func summaryNote(liveFeatures: Bool) -> String {
-        var note = ""
-        note += "Give the normal one- or two-sentence summary. Open it with item.identity "
-        note += "exactly, carry straight on into what the message says, and never speak the "
-        note += "subject line as a label or a heading. "
-        if !MailHeadersOnly.withholdsBodies {
-            note += liveFeatures ? Self.liveBodySummary : Self.realtimeBodySummary
-        } else {
-            note += "Use item.snippet and supplied conversation context for what it says. "
-        }
-        note += "Introduce every item that way, including after an archive "
-        note += "or a next. When the message is one the user sent, name who it went to "
-        note += "from the item's 'to' field — 'your reply to Dana Whitfield', never just 'a reply "
-        note += "you wrote' — using the display name in that field and never its address. "
-        note += "For a thread summary, name the correspondent and who wrote the latest reply, "
-        note += "and never borrow another member's recipients. fromMe true marks a message the user wrote: "
-        note += "call it yours ('your invite', 'you proposed') and never say its sender's name. Credit what "
-        note += "it says — an invitation, a proposed time or place — to the user, never to a participant its "
-        note += "subject names. Credit every other message to its own sender, and quoted "
-        note += "text in a snippet to whoever its attribution line names, never to the quoting sender. When the user asks to reply, say "
-        note += "the recipient address the reply tool resolved, every recipient for reply-all. "
-        note += "Never recite field labels such as From, Subject or Snippet, "
-        note += "never spell the sender's address, and never invent the body. "
-        if MailHeadersOnly.withholdsBodies {
-            note += "No body is available; never fetch or infer one. "
-        } else {
-            note += "Only an explicit word-for-word read request gets the original wording. "
-        }
-        note += "End with item.suggestedQuestion VERBATIM in this same response when supplied. "
-        note += "Exception: after switching items or accounts, a bare yes before this item has been presented "
-        note += "answers the previous item's question, however short it was, and is not permission to present this one. "
-        note += "It needs clarification: Did you mean the previous offer, or something for this email? "
-        note += "Stop any summary underway; ask only that question, without acting. "
-        note += "This overrides automatic presentation and the generic question below. "
-        note += "It is already prepared speech: say the summary AND the whole suggested question, "
-        note += "then stop. A summary alone is incomplete, even for what is this email. Ask it once per item: "
-        note += "answers to follow-ups about this item end without re-asking it, and the offer stays open. No lookup "
-        note += "or delegation is needed to speak these supplied fields. Otherwise ask "
-        note += "'What would you like to do with it?' and nothing else. Without item.suggestedQuestion, never offer an action "
-        note += "of your own (no 'want me to draft/find/accept…'). Do not invent other proactive suggestions. "
-        note += "Wait for the answer. When they "
-        note += "have said what to do — "
-        note += "archive, label, reply, or nothing — do it and call triage_next again in "
-        note += "the SAME turn to move on. Never ask whether they want to carry on."
-        // Without this, an acknowledgement can make the model repeat the current message.
-        note += " Once you have summarized this message, do not summarize it again — if they "
-        note += "answer with nothing that decides anything (\"okay\", \"sure\", \"got it\"), "
-        note += "call triage_next only if the preceding question was the generic action question "
-        note += "or 'How do you want to deal with it?'. "
-        note += "An explicit yes or sure to a concrete suggested action accepts that offer for "
-        note += "this item and account; do not skip it. Delegate it with the suggestion text; the backend picks the tools "
-        note += "and checks the calendar itself. Finding a time is synchronous, never a dispatch: keep this email selected, "
-        note += "wait for the free time, ask whether it works, and do not call triage_next first. "
-        note += "An open question such as 'How do you want to respond?' is not an offer: a bare yes, okay or sure "
-        note += "gives no direction, so ask what they want to say and do not advance. "
-        note += "No declines the suggestion without advancing; ask what they want instead. Then wait. Next "
-        note += "or skip advances without accepting it. Silence or noise accepts nothing."
-        return note
-    }
-
-    /// Every step carries this: noise never archives, and an explicit archive needs no confirmation.
-    private static let archiveRuleNote = " Archive is NEVER the default queue action. A cough, throat-clear, breath, "
-        + "background noise, silence, unintelligible audio or a laugh does not authorize "
-        + "archive_message or a cleanup dispatch. If the user asks to archive, archive the "
-        + "email immediately without asking for confirmation, then continue the queue. "
-        + "Next or skip means triage_next without archiving. A request to read or explain "
-        + "the email means answer that request, not archive or advance. An acknowledgement "
-        + "such as 'that was me, got it' is not an archive instruction. Only the explicit "
-        + "approval of this item's immediately preceding cleanup offer authorizes its "
-        + "proposed cleanup; never infer approval from noise or an earlier email's instruction."
-
-    static func cleanupCoversConversation(_ item: Item, decision: EmailCleanupDecision) -> Bool {
-        guard item.acted == nil, let sender = EmailCleanupPolicy.sender(item.from) else { return false }
-        let matching = Set(decision.matchingMessageIDs)
-        return item.conversation.allSatisfy {
-            matching.contains($0.id) && EmailCleanupPolicy.sender($0.from) == sender
-        }
-    }
-
-    private static func cleanupInput(_ item: Item) -> EmailCleanupInput {
-        EmailCleanupInput(
-            account: item.account,
-            id: item.id,
-            from: item.from)
-    }
-
-    private static func json(_ payload: [String: Any]) -> String {
-        let sanitized = EmailQueueSpeechContract.sanitize(payload)
-        guard let data = try? JSONSerialization.data(withJSONObject: sanitized),
-              let text = String(data: data, encoding: .utf8)
-        else { return "{\"note\":\"The queue could not be read. Say so and stop.\"}" }
-        return text
-    }
-
     // MARK: - Where the mail comes from
 
     /// The band this walk crosses into when the one in hand runs out, or nil at the end of the last one.
     private func nextBand() -> String? {
+        if sectionState.filter == .important { return nil }
         guard let band, let at = MailImportance.walkOrder.firstIndex(of: band),
               at + 1 < MailImportance.walkOrder.count else { return nil }
         return MailImportance.walkOrder[at + 1]
@@ -5118,7 +4871,7 @@ actor LocalTriageQueue {
         before: Int64?, store: MailStore, scope asked: Scope? = nil
     ) async -> LivePageResult {
         let scope = asked ?? self.scope
-        if asked == nil, scope == .all, inboxAheadPages != nil {
+        if asked == nil, inboxAheadPages != nil {
             if let prefetched = inboxAheadPages?.removeValue(forKey: before) { return prefetched }
             inboxAheadPages = nil
         }
@@ -5196,7 +4949,7 @@ actor LocalTriageQueue {
         let incoming = batches.flatMap { $0.map(Self.liveItem(from:)) }
         let fullPage = batches.contains { $0.count >= Self.pageSize }
         let held = Self.messageKeys(items).union(gmailWalkDealtWith)
-            .union(dispatchSweepIDs).union(navigationExcludedIDs)
+            .union(dispatchSweepIDs).union(navigationSuppressedIDs)
         let eligible = Self.gmailEligible(incoming, dealtWithThisWalk: held).filter { item in
             !pendingArchives.contains { $0.matches(account: item.account, ids: item.ids, threadId: item.threadId) }
         }
@@ -5286,7 +5039,7 @@ actor LocalTriageQueue {
             let arrivals = await store.unreadPage(before: nil, limit: Self.pageSize,
                 account: activeAccount ?? snapshotAccount, importanceOrder: true)
             let held = Self.messageKeys(items).union(gmailWalkDealtWith)
-                .union(dispatchSweepIDs).union(navigationExcludedIDs)
+                .union(dispatchSweepIDs).union(navigationSuppressedIDs)
             let candidates = arrivals.filter { row in
                 !held.contains(Self.messageKey(account: row.account, id: row.id))
                     && !pendingArchives.contains { $0.matches(account: row.account, ids: [row.id], threadId: row.threadId) }
@@ -5319,7 +5072,7 @@ actor LocalTriageQueue {
         }
         let siblings = await store.topicSiblings(of: rows)
         let held = Self.messageKeys(items).union(Self.messageKeys(page)).union(gmailWalkDealtWith)
-            .union(dispatchSweepIDs).union(navigationExcludedIDs).union(excluding)
+            .union(dispatchSweepIDs).union(navigationSuppressedIDs).union(excluding)
         let candidates = siblings.filter { row in
             !held.contains(Self.messageKey(account: row.account, id: row.id))
                 && !pendingArchives.contains { $0.matches(account: row.account, ids: [row.id], threadId: row.threadId) }

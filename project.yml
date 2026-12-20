@@ -373,7 +373,123 @@ targets:
         TEST_TARGET_NAME: CodenameJo
         CODE_SIGN_STYLE: Automatic
         GENERATE_INFOPLIST_FILE: YES
+  JoDesktop:
+    type: application
+    platform: iOS
+    sources:
+      - CodenameJo
+      - JoDesktop
+      - Shared
+      - WatchShared
+      - path: prompts
+        type: folder
+        buildPhase: resources
+      - path: SmartTurn
+        type: folder
+        buildPhase: resources
+    configFiles:
+      Debug: Config/Version.xcconfig
+      Release: Config/Version.xcconfig
+    dependencies:
+      - package: Factory
+        product: FactoryKit
+      - package: GRDB
+      - package: WebRTC
+        product: LiveKitWebRTC
+      - package: FluidAudio
+      - package: Prefire
+      - package: mlx-swift-lm
+        product: MLXLLM
+      - package: mlx-swift-lm
+        product: MLXLMCommon
+      - package: mlx-swift-lm
+        product: MLXHuggingFace
+      - package: mlx-swift-lm
+        product: MLXFoundationModels
+      - package: swift-huggingface
+        product: HuggingFace
+      - package: swift-transformers
+        product: Tokenizers
+    settings:
+      base:
+        PRODUCT_NAME: Jo Desktop
+        PRODUCT_MODULE_NAME: CodenameJo
+        OTHER_SWIFT_FLAGS: "$(inherited) $(JO_TEST_SWIFT_FLAGS)"
+        JO_SOURCE_REVISION: unversioned
+        PRODUCT_BUNDLE_IDENTIFIER: $(APP_BUNDLE_ID).desktop
+        SUPPORTS_MACCATALYST: YES
+        DERIVE_MACCATALYST_PRODUCT_BUNDLE_IDENTIFIER: NO
+        TARGETED_DEVICE_FAMILY: "2"
+        SUPPORTS_MAC_DESIGNED_FOR_IPHONE_IPAD: NO
+        INFOPLIST_FILE: JoDesktop/Info.plist
+        CODE_SIGN_ENTITLEMENTS: JoDesktop/JoDesktop.entitlements
+        CODE_SIGN_STYLE: Automatic
+        ASSETCATALOG_COMPILER_APPICON_NAME: DesktopAppIcon
+        ENABLE_USER_SCRIPT_SANDBOXING: YES
+        CURRENT_PROJECT_VERSION: "1"
+  JoDesktopTests:
+    type: bundle.unit-test
+    platform: iOS
+    sources:
+      - JoDesktopTests
+      - JoDesktop/BrowserHTTPFixture.swift
+      - JoDesktop/BackgroundBrowserFixture.swift
+      - CodenameJoTests/LocalForwardTests.swift
+      - CodenameJoTests/GrantAlertSweepTests.swift
+      - CodenameJoTests/MailMIMETests.swift
+      - CodenameJoTests/MailMIMEForwardTests.swift
+      - CodenameJoTests/CustomCommandRulesTests.swift
+      - CodenameJoTests/NotionToolsTests.swift
+      - CodenameJoTests/RemoteMCPClientTests.swift
+      - CodenameJoTests/LocalSlackQueueTests.swift
+      - CodenameJoTests/FeedOfferAnswerTests.swift
+      - CodenameJoTests/FeedFocusTests.swift
+      - CodenameJoTests/LivePromptTests.swift
+      - CodenameJoTests/GoogleSignInFlowTests.swift
+      - CodenameJoTests/GoogleCredentialFailureTests.swift
+      - CodenameJoTests/OpenAIKeyReinstallTests.swift
+      - CodenameJoTests/LiveRequestRecoveryTests.swift
+      - CodenameJoTests/LiveFastActionTests.swift
+      - CodenameJoTests/LiveClientBrainTests.swift
+      - CodenameJoTests/LiveOpenAITests.swift
+      - CodenameJoTests/DispatchWorkerTests.swift
+      - CodenameJoTests/CalendarToolsTests.swift
+      - CodenameJoTests/LiveIntentRouterTests.swift
+      - CodenameJoTests/LocalProfilesTests.swift
+      - CodenameJoTests/ConversationQueueIntegrationTests.swift
+      - CodenameJoTests/EmailPreviewTests.swift
+      - CodenameJoTests/LiveFeedCompletionTests.swift
+      - CodenameJoTests/DispatchQueueReturnPolicyTests.swift
+      - CodenameJoTests/LiveEmailPresentationTests.swift
+      - CodenameJoTests/CustomCommandStoreTests.swift
+      - CodenameJoTests/LocalEmailPresentationTests.swift
+      - CodenameJoTests/EmailQueueSpeechContractTests.swift
+    configFiles:
+      Debug: Config/Version.xcconfig
+      Release: Config/Version.xcconfig
+    dependencies:
+      - target: JoDesktop
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: $(APP_BUNDLE_ID).desktop.tests
+        OTHER_SWIFT_FLAGS: "$(inherited) -DJO_TESTING $(JO_TEST_SWIFT_FLAGS)"
+        SUPPORTS_MACCATALYST: YES
+        DERIVE_MACCATALYST_PRODUCT_BUNDLE_IDENTIFIER: NO
+        TARGETED_DEVICE_FAMILY: "2"
+        GENERATE_INFOPLIST_FILE: YES
+        TEST_HOST: $(BUILT_PRODUCTS_DIR)/Jo Desktop.app/Contents/MacOS/Jo Desktop
+        BUNDLE_LOADER: $(TEST_HOST)
 schemes:
+  JoDesktop:
+    build:
+      targets:
+        JoDesktop: all
+    run:
+      config: Debug
+    test:
+      config: Debug
+      targets:
+        - JoDesktopTests
   JoWatch:
     build:
       targets:

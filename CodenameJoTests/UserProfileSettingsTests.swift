@@ -14,10 +14,11 @@ final class UserProfileSettingsTests: XCTestCase {
         StandingRule.archiveAfterReply.storageKey,
         StandingRule.archiveAfterForward.storageKey,
         StandingRule.archiveAfterLabel.storageKey,
-        DraftsOnly.storageKey, DraftsOnly.byAccountStorageKey,
-        EmailOnboardingContract.mailModeAccountKey, ThreadQueue.storageKey,
+        DraftsOnly.byAccountStorageKey,
+        ThreadQueue.storageKey,
         TriageScope.storageKey,
         AgentLedEmailSettings.key,
+        JoTips.storageKey,
         OnboardingState.storageKey,
         AppearanceSetting.storageKey,
     ]
@@ -53,6 +54,23 @@ final class UserProfileSettingsTests: XCTestCase {
         XCTAssertEqual(UserProfile.capturingLocalSettings().threadQueue, false)
     }
 
+    func testJoTipsChoicePersistsAcrossProfilesAndClearsOnSignOut() throws {
+        XCTAssertTrue(JoTips.isEnabled())
+        var profile = UserProfile()
+        profile.joTipsEnabled = false
+        profile.applyToLocalSettings()
+        XCTAssertFalse(JoTips.isEnabled())
+        let captured = UserProfile.capturingLocalSettings()
+        XCTAssertEqual(captured.joTipsEnabled, false)
+        let decoded = try JSONDecoder().decode(UserProfile.self, from: JSONEncoder().encode(captured))
+        XCTAssertEqual(decoded.joTipsEnabled, false)
+        let effective = try decoded.replacingWorkspaceSettings(with: UserProfile())
+        XCTAssertEqual(effective.joTipsEnabled, false, "Switching workspace must keep the account choice")
+        UserProfile.clearLocalSettings()
+        XCTAssertNil(UserProfile.capturingLocalSettings().joTipsEnabled)
+        XCTAssertTrue(JoTips.isEnabled())
+    }
+
     func testAnEmptyStringIsNotAChoice() {
         UserDefaults.standard.set("", forKey: TriageScope.storageKey)
         XCTAssertNil(UserProfile.capturingLocalSettings().triageScope)
@@ -74,7 +92,7 @@ final class UserProfileSettingsTests: XCTestCase {
     func testApplyingThenCapturingReturnsTheSameChoices() {
         var profile = UserProfile()
         profile.threadQueue = true
-        profile.draftsOnly = false
+        profile.draftsOnlySafeguardByAccount = ["work@example.test": true]
         profile.triageScope = "unread"
         profile.appearance = "dark"
 
@@ -82,7 +100,7 @@ final class UserProfileSettingsTests: XCTestCase {
         let captured = UserProfile.capturingLocalSettings()
 
         XCTAssertEqual(captured.threadQueue, true)
-        XCTAssertEqual(captured.draftsOnly, false)
+        XCTAssertEqual(captured.draftsOnlySafeguardByAccount, ["work@example.test": true])
         XCTAssertEqual(captured.triageScope, "unread")
         XCTAssertEqual(captured.appearance, "dark")
     }
@@ -107,12 +125,12 @@ final class UserProfileSettingsTests: XCTestCase {
         UserDefaults.standard.set(true, forKey: MailHeadersOnly.storageKey)
         UserDefaults.standard.set(true, forKey: ThreadQueue.storageKey)
         UserDefaults.standard.set("dark", forKey: AppearanceSetting.storageKey)
-        UserDefaults.standard.set(false, forKey: DraftsOnly.storageKey)
+        DraftsOnly.set(true, for: "work@example.test")
 
         UserProfile.clearLocalSettings()
 
         for key in [MailHeadersOnly.storageKey, ThreadQueue.storageKey,
-                    AppearanceSetting.storageKey, DraftsOnly.storageKey] {
+                    AppearanceSetting.storageKey, DraftsOnly.byAccountStorageKey] {
             XCTAssertNil(UserDefaults.standard.object(forKey: key), "\(key) survived sign-out")
         }
     }
@@ -141,19 +159,19 @@ final class UserProfileSettingsTests: XCTestCase {
 
     func testAWorkspaceReplacesItsOwnFieldsAndClearsTheOnesItOmits() throws {
         var account = UserProfile()
-        account.draftsOnly = false
+        account.draftsOnlySafeguardByAccount = ["work@example.test": false]
         account.mailFooterEnabled = true
         account.triageScope = "unread"
         account.threadQueue = true
         account.appearance = "dark"
 
         var workspace = UserProfile()
-        workspace.draftsOnly = true
+        workspace.draftsOnlySafeguardByAccount = ["work@example.test": true]
         workspace.threadQueue = false      // not a workspace field — must be ignored
 
         let effective = try account.replacingWorkspaceSettings(with: workspace)
 
-        XCTAssertEqual(effective.draftsOnly, true)
+        XCTAssertEqual(effective.draftsOnlySafeguardByAccount, ["work@example.test": true])
         XCTAssertNil(effective.mailFooterEnabled, "A workspace the field is absent from clears it")
         XCTAssertNil(effective.triageScope)
         XCTAssertEqual(effective.threadQueue, true)

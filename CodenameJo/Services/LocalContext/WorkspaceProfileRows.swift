@@ -68,6 +68,55 @@ struct WorkspaceProfileRows: Sendable {
 
     let dbPool: DatabasePool?
 
+    static func addFeedOrder(_ db: Database) throws {
+        try db.alter(table: Mailbox.databaseTableName) { table in
+            table.add(column: "feed_order", .integer).notNull().defaults(to: 0)
+        }
+    }
+
+    static func addFeedSections(_ db: Database) throws {
+        try db.alter(table: Profile.databaseTableName) {
+            $0.add(column: "feed_sections", .text)
+        }
+    }
+
+    static func addFeedProgress(_ db: Database) throws {
+        try db.alter(table: Profile.databaseTableName) { $0.add(column: "feed_progress", .blob) }
+    }
+
+    func feedProgress(userId: String, profileId: String) async throws -> Data? {
+        try await pool().read { db in
+            try Data.fetchOne(db, sql: "SELECT feed_progress FROM workspace_profile WHERE user_id = ? AND id = ?",
+                              arguments: [userId, profileId])
+        }
+    }
+
+    func saveFeedProgress(_ data: Data, userId: String, profileId: String) async throws {
+        try await pool().write { db in
+            try db.execute(sql: "UPDATE workspace_profile SET feed_progress = ? WHERE user_id = ? AND id = ?",
+                           arguments: [data, userId, profileId])
+        }
+    }
+
+    func feedSections(userId: String, profileId: String) async throws -> [FeedSection] {
+        let json = try await pool().read { db in
+            try String.fetchOne(db, sql: "SELECT feed_sections FROM workspace_profile WHERE user_id = ? AND id = ?",
+                                arguments: [userId, profileId])
+        }
+        let saved = try json.map { try JSONDecoder().decode([FeedSection].self, from: Data($0.utf8)) }
+        return FeedSection.resolved(saved, accounts: try await mailboxes(userId: userId, profileId: profileId))
+    }
+
+    func saveFeedSections(_ sections: [FeedSection], userId: String, profileId: String) async throws {
+        let json = String(decoding: try JSONEncoder().encode(sections), as: UTF8.self)
+        try await pool().write { db in
+            guard try Profile.fetchOne(db, key: ["user_id": userId, "id": profileId]) != nil
+            else { throw WorkspaceProfileError.notFound }
+            try db.execute(sql: "UPDATE workspace_profile SET feed_sections = ? WHERE user_id = ? AND id = ?",
+                           arguments: [json, userId, profileId])
+        }
+    }
+
     private func pool() throws -> DatabasePool {
         guard let dbPool else { throw WorkspaceProfileError.unavailable }
         return dbPool
@@ -148,17 +197,35 @@ struct WorkspaceProfileRows: Sendable {
 
     func mailboxes(userId: String, profileId: String) async throws -> [String] {
         try await pool().read { db in
-            try String.fetchAll(db, sql: "SELECT email FROM workspace_profile_mailbox WHERE user_id = ? AND profile_id = ? ORDER BY email",
+            try String.fetchAll(db, sql: "SELECT email FROM workspace_profile_mailbox WHERE user_id = ? AND profile_id = ? ORDER BY feed_order, email",
                                 arguments: [userId, profileId])
+        }
+    }
+
+    func reorderMailboxes(_ emails: [String], userId: String, profileId: String) async throws {
+        try await pool().write { db in
+            let existing = try String.fetchAll(db, sql: "SELECT email FROM workspace_profile_mailbox WHERE user_id = ? AND profile_id = ? ORDER BY feed_order, email",
+                                               arguments: [userId, profileId])
+            var seen = Set<String>()
+            let order = (emails.map { $0.lowercased() } + existing).filter {
+                existing.contains($0) && seen.insert($0).inserted
+            }
+            for (index, email) in order.enumerated() {
+                try db.execute(sql: "UPDATE workspace_profile_mailbox SET feed_order = ? WHERE user_id = ? AND profile_id = ? AND email = ?",
+                               arguments: [index, userId, profileId, email])
+            }
         }
     }
 
     /// Places each mailbox no profile holds yet into `profileId`. Mapped mailboxes never move.
     func adopt(userId: String, emails: [String], into profileId: String) async throws {
         try await pool().write { db in
-            for email in Set(emails.map { $0.lowercased() }) {
-                try db.execute(sql: "INSERT OR IGNORE INTO workspace_profile_mailbox(user_id, email, profile_id) VALUES (?, ?, ?)",
-                               arguments: [userId, email, profileId])
+            var next = try Int.fetchOne(db, sql: "SELECT MAX(feed_order) FROM workspace_profile_mailbox WHERE user_id = ? AND profile_id = ?",
+                                       arguments: [userId, profileId]).map { $0 + 1 } ?? 0
+            for email in emails.map({ $0.lowercased() }) {
+                try db.execute(sql: "INSERT OR IGNORE INTO workspace_profile_mailbox(user_id, email, profile_id, feed_order) VALUES (?, ?, ?, ?)",
+                               arguments: [userId, email, profileId, next])
+                if db.changesCount > 0 { next += 1 }
             }
         }
     }

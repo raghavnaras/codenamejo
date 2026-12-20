@@ -13,7 +13,14 @@ final class LiveSessionAdapter {
     let wire: ([String: Any]) -> Void
     let emit: (RealtimeSignal) -> Void
     private var clientBrain: LiveClientBrain?
+    var calendarWindow: CalendarRequestWindow? { clientBrain?.calendarWindow }
+    func calendarSource(for call: Call) -> String? { clientBrain?.calendarSource(for: call) }
     private var presentationDelegations = Set<String>()
+    private var abandonedPresentations = Set<String>()
+    private var resultPresentationState: (turn: Int, scope: String?, selection: LiveSelectionGrounding.Selection)?
+    private var buttonPresentationWatchdog: Task<Void, Never>?
+    private var buttonPresentationText = ""
+    var buttonPresentationBound: TimeInterval = 10
     private var lastSettledInput = ""
     var clientBrainState: (() -> (text: String, scope: String?))?
     private var started = false
@@ -32,7 +39,7 @@ final class LiveSessionAdapter {
     private var recoveryOutput: [String: LiveRequestRecovery.Output] = [:]
     var currentRequestDecision: LiveRequestRecovery.Decision? { requestDecisions[inputTurn] }
     var shouldHoldFeedForRequest: Bool {
-        hasUnresolvedQueueAction || currentRequestDecision != nil
+        clientBrain?.holdsFeedDecision == true || hasUnresolvedQueueAction || currentRequestDecision != nil
             || (recoveryRequests[inputTurn] != nil && !turnsWithTools.contains(inputTurn))
     }
     private var turnsWithQueueActions: Set<Int> = []
@@ -52,17 +59,121 @@ final class LiveSessionAdapter {
         return (delegation, recoverySpeech)
     }
     private var inputTurn = 0
+    private(set) var desktopQuiet = false
+    private(set) var narrationMode: WorkSessionMode = .away
+    private var automaticSpeech = false
+    private var automaticOutputBlocked = false
+    private var awayIntroduction: (() -> EmailOpeningResolution?)?
+
+    func setNarrationMode(_ mode: WorkSessionMode) {
+        narrationMode = mode
+        clientBrain?.automaticNarration = mode.automaticNarration
+        awayIntroduction = nil
+        if !mode.automaticNarration {
+            let stopAutomatic = automaticSpeech || (inputTurn == 0 && !backendRunning)
+            cancelEmailOpening(reason: "at_computer")
+            cancelPreparedEmail()
+            if stopAutomatic {
+                speechRequest = nil; speechRequestedAt = nil
+                idlePending = false; unworkedPending = false
+                automaticOutputBlocked = true
+                onOutputSuppressed?(true)
+                finishObservedPlayback(phase: "cancelled")
+                audible = false; finishTranscript()
+                emit(.event(.outputAudioStopped))
+            }
+            append("At computer mode is selected. Stop automatic feed narration. Keep listening and answer explicit requests, including read-aloud. A spoken question does not change this mode. Do not introduce the next email or ask for its disposition. Accepted work and background reporting continue normally.", type: stopAutomatic ? "session.instructions.append" : "session.thinking.append")
+        } else {
+            desktopQuiet = false
+            automaticOutputBlocked = false
+            onOutputSuppressed?(false)
+            append("Away mode is selected. Hands-free feed narration is enabled. Wait for the application to supply the current item; never replay previously skipped items.", type: "session.thinking.append")
+        }
+        diagnostics?.record(.turnTransition, ["transition": "narration_mode_changed", "narration_mode": mode.rawValue,
+            "reason": "explicit_preference", "outcome": mode.automaticNarration ? "automatic_enabled" : "requests_only"])
+    }
+
+    func introduceCurrentWhenSettled(_ resolve: @escaping () -> EmailOpeningResolution?) {
+        guard narrationMode.automaticNarration else { return }
+        awayIntroduction = resolve
+        introduceAwayIfSettled()
+    }
+
+    private func introduceAwayIfSettled() {
+        guard narrationMode.automaticNarration, canSelectReturnedWork,
+              pendingContext.isEmpty, pendingFunctionOutputs.isEmpty, !speechRequested, !audible,
+              !hasUnresolvedQueueAction, clientBrain?.holdsFeedDecision != true,
+              inputTurn == 0 || finalizedInput, let resolve = awayIntroduction else { return }
+        awayIntroduction = nil
+        guard let latest = resolve() else { return }
+        stageEmailOpening(resolve)
+        presentPreparedEmail(latest.line)
+    }
+
+    private func speechAllowed(automatic: Bool) -> Bool {
+        let allowed = !automatic || narrationMode.automaticNarration
+        diagnostics?.record(.turnTransition, ["transition": "narration_policy", "narration_mode": narrationMode.rawValue,
+            "reason": automatic ? "automatic_feed" : "requested_or_reported_result", "outcome": allowed ? "allowed" : "suppressed"])
+        return allowed
+    }
+
+    private func allowRequestedSpeech() {
+        automaticSpeech = false
+        automaticOutputBlocked = false
+        if !desktopQuiet { onOutputSuppressed?(false) }
+        _ = speechAllowed(automatic: false)
+    }
+    private var quietInput: (text: String, end: Double)?
+    private var desktopDismissedThroughTurn = -1
+    var onOutputSuppressed: ((Bool) -> Void)?
+
+    func beginDesktopInteraction(origin: String, revision: Int) {
+        guard !closed else { return }
+        cancelEmailOpening(reason: "desktop_action")
+        desktopQuiet = true
+        quietInput = nil
+        desktopDismissedThroughTurn = inputTurn
+        inputFinalizer?.cancel()
+        silentInputWatchdog?.cancel()
+        stopQueueActionRecovery()
+        onOutputSuppressed?(true)
+        releaseResultPresentation(turn: inputTurn, reason: "desktop_action")
+        cancelPreparedEmail()
+        speechRequest = nil
+        speechRequestedAt = nil
+        buttonPresentationWatchdog?.cancel()
+        waitBeatsSpoken = Self.waitBeats.count
+        finishObservedPlayback(phase: "cancelled")
+        audible = false
+        finishTranscript()
+        emit(.event(.outputAudioStopped))
+        append("Stop speaking now. The user is working with desktop controls. Keep accepted work running and retain its receipts, but do not narrate actions, results, or the next item. Stay silent until a new substantive spoken request. An acknowledgment such as okay is not a request to resume.", type: "session.instructions.append")
+        diagnostics?.record(.turnTransition, ["transition": "desktop_speech_suppressed", "input_source": origin,
+            "queue_revision": String(revision), "reason": "desktop_action", "outcome": "quiet"])
+    }
+
+    static func desktopBackchannel(_ text: String) -> Bool {
+        LiveRequestRecovery.isBackchannel(text) || ["okay", "ok", "yeah", "yes", "thanks", "thank you", "got it"]
+            .contains(SpokenAnswerText.words(text).joined(separator: " "))
+    }
     private var inputTurns: [(turn: Int, start: Double)] = []
     private var backgroundRequestTurns: Set<Int> = []
     private var backgroundStartedTurns: Set<Int> = []
     private var finalizedInput = false
     private var authorizationText = ""
+    var allowsNewDispatch: Bool {
+        finalizedInput && !closed && !desktopQuiet && inputTurn > desktopDismissedThroughTurn
+            && LiveRequestRecovery.dispatchRefusal(authorizationText) == nil
+    }
+    private var sourceInquiryTurn: Int?
     private var questionTurn: Int?
     private var speechAfterInput = ""
     private var delegationTurns: [String: Int] = [:]
     private var turnsWithTools: Set<Int> = []
     private var activeFastCall: (id: String, turn: Int, delegation: String)?
     private var fastResults: [Int: String] = [:]
+    private var locallyAcceptedInputs: [Int: String] = [:]
+    private var locallyPresentedTurns = Set<Int>()
     private var outbox: [[String: Any]] = []
     private var calls: [Call] = []
     private var seenCalls: Set<String> = []
@@ -83,6 +194,14 @@ final class LiveSessionAdapter {
         + "Tell the user briefly that it did not confirm, then wait for their next instruction."
     private var runningResponses: Set<String> = []
     private var backendStarting = false
+    var canSelectReturnedWork: Bool {
+        started && !closed && !backendRunning && !continuationOwed && activeCall == nil
+            && activeFastCall == nil && calls.isEmpty
+    }
+    func canRestoreReturnedWork(_ callID: String) -> Bool {
+        started && !closed && activeFastCall?.id == callID && activeFastCall?.turn == inputTurn
+            && activeCall == nil && calls.isEmpty
+    }
     private var backendRunning: Bool { backendStarting || !runningResponses.isEmpty }
     var isWorkSettled: Bool {
         started && !closed && !backendRunning && activeCall == nil && activeFastCall == nil
@@ -96,8 +215,66 @@ final class LiveSessionAdapter {
     private var pendingFunctionOutputs: [[String: Any]] = []
     private var continuationOwed = false
     private var pendingContext: Set<String> = []
-    private var speechRequest: String?
+    private var speechRequest: String? { didSet { speechIsCurrent = nil } }
+    private var speechIsCurrent: (() -> Bool)?
     private var preparedSpeechPending = false
+    struct EmailOpeningResolution: Equatable {
+        let line: String
+        let summary: String?
+        let revision: Int
+        let reason: String
+        let targetHash: String
+    }
+    private var emailOpeningResolver: (() -> EmailOpeningResolution?)?
+    private var emailOpeningSelected: EmailOpeningResolution?
+    private var emailOpeningCommitted = false
+    private var emailOpeningPlayed = false
+
+    /// Resolve at the speech boundary, not when the queue first selected its item.
+    func stageEmailOpening(_ resolve: @escaping () -> EmailOpeningResolution?) {
+        guard speechAllowed(automatic: true) else { return }
+        emailOpeningResolver = resolve
+        emailOpeningSelected = nil
+        emailOpeningCommitted = false
+        emailOpeningPlayed = false
+    }
+
+    private func logEmailOpening(_ phase: String, _ resolution: EmailOpeningResolution?, reason: String? = nil) {
+        diagnostics?.record(.turnTransition, ["transition": "email_opening_presentation", "phase": phase,
+            "reason": reason ?? resolution?.reason ?? "selection_changed",
+            "target_hash": resolution?.targetHash ?? "none",
+            "task_revision": String(resolution?.revision ?? -1),
+            "complete": String(resolution?.summary != nil)])
+    }
+
+    func cancelEmailOpening(reason: String) {
+        guard emailOpeningResolver != nil else { return }
+        logEmailOpening("dropped", emailOpeningSelected, reason: reason)
+        emailOpeningResolver = nil
+        if !emailOpeningCommitted { speechRequest = nil }
+    }
+
+    /// A prepared summary supersedes an unsaid fallback. Once speech has started, only
+    /// the missing summary is recovered at silence; never another greeting or question.
+    func refreshEmailOpening() {
+        guard narrationMode.automaticNarration, !closed, !desktopQuiet, farewell == nil, let resolve = emailOpeningResolver else { return }
+        guard let latest = resolve() else { cancelEmailOpening(reason: "selection_or_profile_changed"); return }
+        guard emailOpeningCommitted else { flushSpeech(); return }
+        guard emailOpeningSelected?.summary == nil, let summary = latest.summary else { return }
+        if audible { return }
+        if emailOpeningPlayed {
+            guard !backendRunning, activeCall == nil, !hasUnresolvedQueueAction else { return }
+            emailOpeningResolver = nil
+            logEmailOpening("recovered_at_boundary", latest)
+            speakExactly(summary, automatic: true)
+        } else {
+            logEmailOpening("coalesced_before_playback", latest)
+            append("Cancel the queued email fallback before speaking it. Use only the latest application-supplied summary; give one introduction and one closing question.", type: "session.instructions.append")
+            emailOpeningCommitted = false
+            speechRequest = "Follow the latest application-supplied opening line exactly, then stop."
+            flushSpeech()
+        }
+    }
     private var speechRequestedAt: Double?
     /// Live takes a few seconds to turn a speech request into audio; nothing is audible yet.
     static let speechStartGrace: Double = 5
@@ -113,19 +290,32 @@ final class LiveSessionAdapter {
     private var farewell: LiveFarewellPlayback?
     private var assistantID = UUID().uuidString
     private var assistantText = ""
+    var historyIDForTurn: ((Int) -> String?)?
+    /// The meter observes playout, while transcript items provide the join when available.
+    var onPlaybackBoundary: ((String, String?, String) -> Void)?
+    private var observedPlayback: (id: String, item: String?)?
+    var diagnostics: VoiceDiagnostics.Session?
+    private var toolStartedAt: [String: TimeInterval] = [:]
     private var inputID = UUID().uuidString
     private var inputText = ""
     private var inputEnd: Double = 0
     private var outputEnd: Double = 0
     private var inputFinalizer: Task<Void, Never>?
+    private var silentInputWatchdog: Task<Void, Never>?
+    var silentInputRecoveryDelay: TimeInterval = 1.5
+    var silentInputBound: TimeInterval = 10
     private var audible = false
     private var lastAudio = Date.distantPast
     private var lastInputAt: Date?
     private var lastOutputAt = Date.distantPast
     private var delegationStartedAt: [String: Date] = [:]
     private var delegationHandoffMs: [String: Int] = [:]
-    private var delegationStepTools: [String: [String]] = [:]
+    private var responseStepTools: [String: [String]] = [:]
+    private var responseStartedAt: [String: Date] = [:]
+    private var completedResponseIDs = Set<String>()
+    var telemetryNow: () -> Date = Date.init
     private var clockAppendedAt: Date?
+    private var clockZone: String?
     /// Presence lines for a quiet tool turn; none names a tool or matches a stall phrase in `announcesLookup`.
     static let waitBeats = ["Still working on that.", "Still here, still working on that."]
     var waitBeatQuiet: TimeInterval = 4
@@ -156,6 +346,7 @@ final class LiveSessionAdapter {
     static let noteReference = "Same queue instructions as the earlier step that carried them in full; they still apply."
 
     static func explicitlyRequestsBackground(_ text: String) -> Bool {
+        guard !LiveRequestRecovery.isFeedback(text) else { return false }
         let normalized = text.lowercased()
         if normalized.range(of: #"\b(?:not|never|don't|do not)\s+(?:do|put|run|handle)?\s*(?:it|this|that)?\s*in (?:the |a )?background\b"#,
                             options: .regularExpression) != nil { return false }
@@ -168,12 +359,16 @@ final class LiveSessionAdapter {
         self.emit = emit
     }
 
+    func brainRequestWasSent(_ id: String) { clientBrain?.requestWasSent(id) }
+
     func enableClientDelegation(request: @escaping LiveClientBrain.Request) {
         clientBrain = LiveClientBrain(request: request, deliver: { [weak self] event in
             guard let data = try? JSONSerialization.data(withJSONObject: event) else { return }
             self?.receive(data)
         }, speak: { [weak self] text, delegation in
             guard let self, !closed else { return }
+            guard !desktopQuiet, (delegation.flatMap { self.delegationTurns[$0] } ?? inputTurn) > desktopDismissedThroughTurn else { return }
+            allowRequestedSpeech()
             // Recovery decisions are structured backend output, not words for the speaker.
             var spoken = text
             if let id = recoveryRequests[inputTurn] {
@@ -182,19 +377,96 @@ final class LiveSessionAdapter {
                       value["request_id"] as? String == id, let message = value["message"] as? String else { return }
                 spoken = message
             }
-            append(spoken, type: "session.commentary.append", delegation: delegation)
+            if clientBrain?.needsExactCalendarSpeech == true || clientBrain?.needsSelectedSource == true { speakExactly(spoken) }
+            else { append(spoken, type: "session.commentary.append", delegation: delegation) }
         }, failed: { [weak self] message in
             guard let self, !closed else { return }
             backendStarting = false
             continuationOwed = false
             resolvedInputTurns.insert(inputTurn)
             stopQueueActionRecovery()
-            emit(.event(.error(message: message, code: "live_client_brain_failed")))
+            if fastResults[inputTurn] != nil {
+                buttonPresentationWatchdog?.cancel()
+                emit(.event(.error(message: "Jo couldn't present the action's result. Check Live Activity before trying it again; you can continue with the feed buttons.", code: "live_button_presentation_timeout")))
+            } else {
+                emit(.event(.error(message: message, code: "live_client_brain_failed")))
+            }
         })
+        clientBrain?.automaticNarration = narrationMode.automaticNarration
+        clientBrain?.onRequestTransition = { [weak self] reason, request, delegation, turn in
+            guard let self else { return }
+            var fields = ["transition": reason, "request_id": request,
+                "delegation_id": delegation, "input_turn": String(turn)]
+            if reason.hasPrefix("selected_source_"), let key = (clientBrainState?().text).flatMap(LiveEmailPresentation.Key.selection) {
+                fields["target_hash"] = diagnostics?.target(MailSelection(account: key.account, messageID: key.messageId).canonical)
+                fields["phase"] = "source_evidence_answer"
+            }
+            diagnostics?.record(.turnTransition, fields)
+        }
+        clientBrain?.present = { [weak self] text in
+            guard let self, !closed else { return }
+            let expected = resultPresentationState
+            refreshBrainState()
+            if expected != nil, resultPresentationState == nil { return }
+            speakExactly(text)
+        }
+        clientBrain?.onAttemptOutcome = { [weak self] turn, fields in
+            guard let self else { return }
+            var fields = fields
+            fields["input_turn"] = String(turn)
+            fields["turn_id"] = historyIDForTurn?(turn) ?? String(turn)
+            diagnostics?.record(.brainAttemptEnded, fields)
+        }
+        clientBrain?.onCalendarIntent = { [weak self] fields in
+            self?.diagnostics?.record(.turnTransition, fields)
+        }
+        clientBrain?.onReplyComposition = { [weak self] fields in
+            self?.diagnostics?.record(.turnTransition, fields)
+        }
+        clientBrain?.onPresentationInvalidated = { [weak self] reason, selection in
+            guard let self else { return }
+            diagnostics?.record(.turnTransition, ["transition": "presentation_invalidated",
+                "reason": reason, "input_turn": String(inputTurn),
+                "target_hash": selection.map { self.diagnostics?.target($0) ?? "unknown" } ?? "none"])
+            guard reason == "unsupported_spoken_introduction" else { return }
+            cancelPreparedEmail()
+            recoverySpeech = ""
+            speechAfterInput = ""
+            append("Stop the unsupported email introduction. No email is selected. Correct this once: "
+                + LiveSelectionGrounding.correction
+                + " Do not repeat its description or ask what to do with it. Wait for an application-selected item.",
+                type: "session.instructions.append")
+        }
+    }
+
+    func jobCompleted(id: UUID, result: String) {
+        clientBrain?.jobCompleted(id: id, result: result)
+    }
+
+    func turn(for delegation: String) -> Int { delegationTurns[delegation] ?? inputTurn }
+
+    func correctEmailInterpretation() {
+        cancelPreparedEmail()
+        refreshBrainState()
+        clientBrain?.correctEmailInterpretation()
+        append("The user corrected the selected email's interpretation. Discard its earlier assistant summary and use the source-scoped userCorrection in the application context. Do not repeat the old introduction or treat feedback as authorization to act.", type: "session.instructions.append")
+    }
+
+    func correctLookup(_ text: String) -> Bool {
+        guard clientBrain?.correctLookup(text) == true else { return false }
+        cancelPreparedEmail()
+        append("The user corrected the active email lookup. Apply activeLookup.corrections to the search; keep its held email unchanged and do not repeat that email's introduction.", type: "session.thinking.append")
+        return true
     }
 
     private func refreshBrainState() {
-        if let state = clientBrainState?() { clientBrain?.updateState(state.text, scope: state.scope) }
+        if let state = clientBrainState?() {
+            if let expected = resultPresentationState,
+               expected.scope != state.scope || expected.selection != LiveSelectionGrounding.selection(state.text) {
+                releaseResultPresentation(turn: expected.turn, reason: "selection_changed")
+            }
+            clientBrain?.updateState(state.text, scope: state.scope)
+        }
     }
 
     /// Live answers a question itself, so assessing it again, now or on a later turn, repeats the answer.
@@ -246,14 +518,56 @@ final class LiveSessionAdapter {
         "question", "thing", "alright", "right", "absolutely", "that", "s", "a", "hmm", "let", "me", "see",
     ]
 
-    private func authorizationWasAnswered() -> Bool {
-        if LiveRequestRecovery.isBackchannel(authorizationText) { return true }
-        guard !recoverySpeech.isEmpty else { return false }
-        if LiveFastAction.parse(authorizationText) != nil { return true }
-        let words = authorizationText.lowercased().split(whereSeparator: { !$0.isLetter })
-            .joined(separator: " ")
-        // Only standalone acknowledgements can expire without a tool resolving the request.
-        return ["yes", "yeah", "yep", "thanks", "thank you"].contains(words)
+    /// A click owns a new turn. It cannot inherit unfinished speech or overtake another tool.
+    var buttonActionBlockReason: String? {
+        if !started || closed { return "The Live connection is not ready." }
+        if farewell != nil { return "This session is ending." }
+        if activeCall != nil || activeFastCall != nil || !calls.isEmpty || !pendingFunctionOutputs.isEmpty {
+            if let call = activeCall, presentationDelegations.contains(call.delegation) {
+                return "The action returned. Jo is reading context for its spoken result."
+            }
+            return "An action is still running. Its result must arrive before another action can start."
+        }
+        if backendRunning || continuationOwed {
+            return fastResults[inputTurn] == nil ? "Jo is finishing the current request." : "The action returned. Jo is preparing its spoken result."
+        }
+        if hasUnresolvedQueueAction { return "Jo is resolving your previous spoken request." }
+        if inputTurn > 0 && !finalizedInput { return "Finish speaking before using a feed action." }
+        return nil
+    }
+
+    func beginButtonAction(callId: String, action: LiveFastAction) -> Bool {
+        trace("button_action_attempt", call: callId)
+        guard buttonActionBlockReason == nil else {
+            trace("button_action_refused", call: callId)
+            return false
+        }
+        buttonPresentationWatchdog?.cancel()
+        silentInputWatchdog?.cancel()
+        inputFinalizer?.cancel()
+        finishTranscript()
+        cancelPreparedEmail()
+        completedDelegation = nil
+        recoverySpeech = ""
+        speechAfterInput = ""
+        lastTranscriptAt = nil
+        idlePending = false
+        unworkedPending = false
+        stopQueueActionRecovery()
+        inputID = UUID().uuidString
+        inputText = ""
+        inputTurn += 1
+        finalizedInput = true
+        authorizationText = ""
+        activeFastCall = (callId, inputTurn, callId)
+        delegationTurns[callId] = inputTurn
+        turnsWithTools.insert(inputTurn)
+        turnsWithQueueActions.insert(inputTurn)
+        refreshBrainState()
+        clientBrain?.user(action.requestText, turn: inputTurn)
+        trace("button_action_started", call: callId, delegation: callId)
+        emit(.liveButtonAction(callId, action))
+        return true
     }
 
     /// `action` nil is a local action that is not one of the four quick ones (a dispatch the
@@ -265,6 +579,7 @@ final class LiveSessionAdapter {
         }
         guard started, !closed, farewell == nil else { return decline("session") }
         guard finalizedInput, inputTurn > 0 else { return decline("input_pending") }
+        guard !LiveRequestRecovery.isBackchannel(inputText) else { return decline("acknowledgment") }
         guard !backgroundRequestTurns.contains(inputTurn) else { return decline("background_request") }
         guard routed || LiveFastAction.parse(authorizationText) == action else { return decline("authorization") }
         guard activeCall == nil, activeFastCall == nil, calls.isEmpty, !continuationOwed
@@ -322,10 +637,15 @@ final class LiveSessionAdapter {
         return true
     }
 
-    func resolveLocalInput() {
+    func resolveLocalInput(applicationResult: String? = nil, allowPresentation: Bool = true) {
         resolvedInputTurns.insert(inputTurn)
         authorizationText = ""
         stopQueueActionRecovery()
+        if let applicationResult {
+            locallyAcceptedInputs[inputTurn] = applicationResult
+            if !allowPresentation { locallyPresentedTurns.insert(inputTurn) }
+            clientBrain?.recordFastResult(applicationResult, turn: inputTurn)
+        }
     }
 
     func allowsFastFollowup(_ call: Call) -> Bool {
@@ -350,6 +670,15 @@ final class LiveSessionAdapter {
         continuationDelegation = fast.delegation
         activeFastCall = nil
         trace("fast_result", call: id, delegation: fast.delegation)
+        guard fast.turn == inputTurn else {
+            // A late provider receipt belongs to its original action. Do not promote it into
+            // a new request or bind it to the newly selected email during an acknowledgment.
+            trace("fast_result_retained_for_original_turn", call: id, delegation: fast.delegation)
+            flushFunctionOutputs()
+            runNextCall()
+            return true
+        }
+        watchButtonPresentation(turn: fast.turn)
         if let clientBrain {
             let preamble = output.prefix { $0 != "{" }
             let alreadyPresented = preamble.contains("The application is presenting")
@@ -361,6 +690,9 @@ final class LiveSessionAdapter {
                 fastResults[inputTurn] = result
                 emit(.liveDelegation(id, userTurn: inputTurn))
                 refreshBrainState()
+                if let state = clientBrainState?() {
+                    resultPresentationState = (inputTurn, state.scope, LiveSelectionGrounding.selection(state.text))
+                }
                 clientBrain.presentResult(result, delegation: id, turn: inputTurn)
             }
         } else {
@@ -382,6 +714,8 @@ final class LiveSessionAdapter {
             }
             if payload["type"] as? String == "response.create" {
                 refreshBrainState()
+                // Client lifecycle events are synchronous; an obsolete continuation may start no request.
+                backendStarting = false
                 clientBrain.continueResponse(delegation: continuationDelegation)
                 return
             }
@@ -443,6 +777,8 @@ final class LiveSessionAdapter {
     /// - Parameter awaitingAcknowledgement: whether speech waits for Live to acknowledge this content.
     ///   False only when the speech request follows immediately on this channel (`presentPreparedEmail`).
     private func append(_ text: String, type: String, awaitingAcknowledgement: Bool = true, delegation: String? = nil) {
+        guard type != "session.commentary.append" || !desktopQuiet else { return }
+        if type == "session.commentary.append" { speechRequestedAt = ProcessInfo.processInfo.systemUptime }
         let text = clientBrain == nil ? text : LiveCompactContext.text(text)
         if type != "session.commentary.append" { clientBrain?.observe(text) }
         // UTF-8 byte bounds also bound tokens; never truncate email context to fit an append.
@@ -500,13 +836,16 @@ final class LiveSessionAdapter {
     /// Refreshed on a new user turn once it is five minutes old or the day has changed.
     func appendClock(now: Date = Date(), zone: TimeZone = .current) {
         if let last = clockAppendedAt, now.timeIntervalSince(last) < 300,
-           Calendar.current.isDate(last, inSameDayAs: now) { return }
+           clockZone == zone.identifier, Calendar.current.isDate(last, inSameDayAs: now) { return }
         clockAppendedAt = now
+        clockZone = zone.identifier
         append(Self.clockLine(now: now, zone: zone), type: "session.thinking.append", awaitingAcknowledgement: false)
     }
 
     /// Greeting directions are trusted app instructions, separate from email context.
     func prepareOpening(instructions: String) {
+        guard speechAllowed(automatic: true) else { return }
+        automaticSpeech = true
         guard !openingPrepared else { return }
         openingPrepared = true
         append("For the opening response only, speak in English now without waiting for the caller. "
@@ -518,6 +857,8 @@ final class LiveSessionAdapter {
     /// - Parameter phoneAnswersYes: the phone presents the first email itself on a plain yes, so
     ///   the speaker's own reply to it is kept to a word that the presentation can follow.
     func prepareFeedOffer(instructions: String, phoneAnswersYes: Bool = false) {
+        guard speechAllowed(automatic: true) else { return }
+        automaticSpeech = true
         guard !openingPrepared else { return }
         openingPrepared = true
         append("For the opening response only, speak in English now without waiting for the caller. "
@@ -536,6 +877,11 @@ final class LiveSessionAdapter {
     ///   rather than an earlier email, so the speaker finishes it instead of being cut off.
     func presentPreparedEmail(_ line: String, interruptsSpeech: Bool = true,
                               request: String = emailPresentationRequest) {
+        guard speechAllowed(automatic: true) else { return }
+        automaticSpeech = true
+        guard !desktopQuiet else { return }
+        refreshBrainState()
+        guard clientBrain?.holdsFeedDecision != true else { return }
         guard !closed, farewell == nil, line.utf8.count <= 450 else { return }
         if audible, interruptsSpeech {
             trace("presentation_superseded")
@@ -553,6 +899,9 @@ final class LiveSessionAdapter {
     /// A scripted step too long for `presentPreparedEmail`'s single chunk: speech waits for
     /// every chunk to be acknowledged, then the speaker presents it without a backend turn.
     func presentScript(_ text: String) {
+        guard speechAllowed(automatic: true) else { return }
+        automaticSpeech = true
+        guard !desktopQuiet else { return }
         guard !closed, farewell == nil, !text.isEmpty else { return }
         append(text, type: "session.thinking.append")
         speechRequest = "Present the latest application-supplied step now, in your own voice, keeping every sender name and quoted phrase. End on its question and wait for the user. Do not delegate."
@@ -578,9 +927,14 @@ final class LiveSessionAdapter {
 
     /// Recite one supplied line and stop. The model composes from thinking appends; it recites
     /// only from the commentary channel.
-    func speakExactly(_ line: String) {
+    func speakExactly(_ line: String, automatic: Bool = false, ifCurrent: (() -> Bool)? = nil) {
+        guard !desktopQuiet else { return }
+        guard speechAllowed(automatic: automatic) else { return }
+        if automatic { automaticSpeech = true } else { allowRequestedSpeech() }
         guard !closed, farewell == nil, !line.isEmpty else { return }
+        guard ifCurrent?() != false else { return }
         speechRequest = "Say exactly: \(line) Then stop speaking. Say nothing else and call no tool."
+        speechIsCurrent = ifCurrent
         preparedSpeechPending = false
         flushSpeech()
     }
@@ -602,6 +956,18 @@ final class LiveSessionAdapter {
                     return
                 }
                 trace("tool_result", call: id, delegation: activeCall?.delegation)
+                if let call = activeCall {
+                    let start = toolStartedAt.removeValue(forKey: id)
+                    let delivery = start == nil && output.hasPrefix("Not executed:") ? "refused"
+                        : call.name == UserFeedbackTool.name && output.hasPrefix("Feedback was NOT saved:") ? "failed"
+                        : call.name == UserFeedbackTool.name && output.hasPrefix("Feedback saved locally in Jo's logs. Reference:") ? "success" : "reported"
+                    var fields = ["call_id": id, "tool": call.name, "delegation_id": call.delegation,
+                                  "turn_id": (historyIDForTurn?(delegationTurns[call.delegation] ?? inputTurn) ?? String(delegationTurns[call.delegation] ?? inputTurn)), "outcome": delivery]
+                    if let start {
+                        fields["duration_ms"] = String(Int((ProcessInfo.processInfo.systemUptime - start) * 1000))
+                    }
+                    diagnostics?.record(.toolResultDelivered, fields)
+                }
                 if ["dispatch", "dispatch_command"].contains(activeCall?.name ?? ""),
                    output.hasPrefix("Started."),
                    let delegation = activeCall?.delegation,
@@ -618,8 +984,10 @@ final class LiveSessionAdapter {
                 callWatchdog?.cancel()
                 callWatchdog = nil
                 continuationOwed = true
+                trace("continuation_owed", delegation: continuationDelegation)
                 flushFunctionOutputs()
                 runNextCall()
+                continueBackendIfReady()
             } else if let content = item["content"] as? [[String: Any]] {
                 let text = content.compactMap { $0["text"] as? String }.joined(separator: "\n")
                 send(["type": "response.item.create", "event_id": UUID().uuidString,
@@ -630,7 +998,21 @@ final class LiveSessionAdapter {
                        awaitingAcknowledgement: payload["await_context_ack"] as? Bool ?? true)
             }
         case "response.create":
+            if !narrationMode.automaticNarration, inputTurn == 0 {
+                _ = speechAllowed(automatic: true)
+                continueBackendIfReady()
+                return
+            }
+            guard !desktopQuiet, inputTurn > desktopDismissedThroughTurn else {
+                continueBackendIfReady()
+                return
+            }
             guard farewell == nil else { return }
+            if clientBrain != nil, fastResults[inputTurn] != nil {
+                continueBackendIfReady()
+                flushSpeech()
+                return
+            }
             if let instructions = (payload["response"] as? [String: Any])?["instructions"] as? String {
                 // A thinking append outlives its response, so an unscoped grant would become a
                 // standing order to narrate actions without delegating.
@@ -670,17 +1052,18 @@ final class LiveSessionAdapter {
             for payload in outbox { wire(payload) }
             outbox.removeAll()
             emit(.connected)
-            emit(.event(.sessionCreated(model: "gpt-live-1")))
+            emit(.event(.sessionCreated(model: LivePrompt.speakerModel)))
             emit(.event(.mcpToolsListed))
         case "session.delegation.created":
             if let delegation = event["delegation"] as? [String: Any], let id = delegation["id"] as? String {
-                delegationStartedAt[id] = Date()
+                delegationStartedAt[id] = telemetryNow()
                 if lastInputAt != nil { delegationHandoffMs[id] = elapsed(since: lastInputAt) }
                 let offset = event["offset_ms"] as? Double
                 let turn = offset.flatMap { offset in inputTurns.last { $0.start <= offset }?.turn } ?? inputTurn
                 delegationTurns[id] = turn
                 if turn == inputTurn { unworkedPending = false }
                 if let responseID = delegation["response_id"] as? String {
+                    responseStartedAt[responseID] = responseStartedAt[responseID] ?? telemetryNow()
                     responseDelegations[responseID] = id
                     runningResponses.insert(responseID)
                 }
@@ -689,11 +1072,19 @@ final class LiveSessionAdapter {
                 emit(.liveDelegation(id, userTurn: turn))
                 if delegation["target"] as? String == "client", let clientBrain {
                     refreshBrainState()
-                    clientBrain.begin(id, live: true, turn: turn)
-                    if finalizedInput { clientBrain.settle(turn: inputTurn) }
+                    if let result = locallyAcceptedInputs[turn], turn == inputTurn {
+                        if locallyPresentedTurns.insert(turn).inserted {
+                            presentationDelegations.insert(id)
+                            clientBrain.presentResult(result + "\n" + (clientBrainState?().text ?? ""), delegation: id, turn: turn)
+                        }
+                    } else {
+                        clientBrain.begin(id, live: true, turn: turn)
+                        if finalizedInput { clientBrain.settle(turn: inputTurn) }
+                    }
                 }
             }
         case "response.event":
+            if let delegation = event["delegation_id"] as? String, abandonedPresentations.contains(delegation) { return }
             guard let nested = event["event"] as? [String: Any], let kind = nested["type"] as? String else { return }
             let responseID = nested["response_id"] as? String
                 ?? (nested["response"] as? [String: Any])?["id"] as? String
@@ -701,6 +1092,7 @@ final class LiveSessionAdapter {
                 responseDelegations[responseID] = delegation
             }
             if kind == "response.created", let responseID {
+                responseStartedAt[responseID] = responseStartedAt[responseID] ?? telemetryNow()
                 if responseDelegations[responseID] == nil {
                     responseDelegations[responseID] = continuationDelegation
                 }
@@ -730,36 +1122,41 @@ final class LiveSessionAdapter {
                 clientBrain?.acceptToolCall(id)
                 calls.append(Call(id: id, name: name, arguments: arguments, delegation: delegation,
                                   recoveryAnchor: delegationTurns[delegation].flatMap { recoveryAnchors[$0] }))
-                delegationStepTools[delegation, default: []].append(name)
+                if let outputResponseID { responseStepTools[outputResponseID, default: []].append(name) }
                 RealtimeLog.log("live: \(name) ready \(elapsed(since: delegationStartedAt[delegation]))ms after delegation")
                 runNextCall()
             }
             if kind == "response.completed" {
+                guard let responseID, completedResponseIDs.insert(responseID).inserted else { return }
                 let usageJSON = (nested["response"] as? [String: Any])?["usage"] as? [String: Any]
-                if let delegation = responseID.flatMap({ responseDelegations[$0] }),
+                let requestStart = responseStartedAt.removeValue(forKey: responseID)
+                let requestMS = requestStart.map { max(0, Int(telemetryNow().timeIntervalSince($0) * 1000)) } ?? -1
+                if let delegation = responseDelegations[responseID],
                    let started = delegationStartedAt[delegation] {
                     let usage = usageJSON.map(Self.backendUsage)
-                    let spoke = lastInputAt.map { Int($0.timeIntervalSince(started) * 1000) } ?? 0
+                    let originTurn = delegationTurns[delegation]
+                    let spoke = originTurn == inputTurn ? lastInputAt.map { Int($0.timeIntervalSince(started) * 1000) } ?? 0 : 0
                     emit(.liveBrainStep(CommandRecord.BrainStep(
-                        ms: elapsed(since: started),
-                        tools: delegationStepTools.removeValue(forKey: delegation),
+                        ms: requestMS,
+                        tools: responseStepTools.removeValue(forKey: responseID),
                         inputTokens: usage?.inputTokens, cachedTokens: usage?.cachedTokens,
                         outputTokens: (usageJSON?["output_tokens"] as? NSNumber)?.intValue,
                         handoffMs: delegationHandoffMs.removeValue(forKey: delegation),
-                        userSpokeMs: spoke > 0 ? spoke : nil)))
+                        userSpokeMs: spoke > 0 ? spoke : nil,
+                        responseID: responseID, delegationID: delegation,
+                        turnID: originTurn.flatMap { historyIDForTurn?($0) }, inputTurn: originTurn,
+                        requestStartedAt: requestStart, requestFinishedAt: telemetryNow())))
                 }
                 if let usage = usageJSON {
-                    let delegation = responseID.flatMap { responseDelegations[$0] }
-                    emit(.liveBackendUsage(Self.backendUsage(usage),
-                                           ms: elapsed(since: delegation.flatMap { delegationStartedAt[$0] })))
+                    emit(.liveBackendUsage(Self.backendUsage(usage), ms: requestMS))
                 }
-                let streamedOutput = responseID.flatMap { recoveryOutput.removeValue(forKey: $0) }
+                let streamedOutput = recoveryOutput.removeValue(forKey: responseID)
                 trace("backend_completed", call: responseID)
-                if let responseID { runningResponses.remove(responseID) }
+                runningResponses.remove(responseID)
                 flushFunctionOutputs()
                 runNextCall()
                 continueBackendIfReady()
-                if let delegation = responseID.flatMap({ responseDelegations[$0] }),
+                if let delegation = responseDelegations[responseID],
                    delegationTurns[delegation] == inputTurn {
                     completedDelegation = delegation
                     idlePending = true
@@ -799,6 +1196,7 @@ final class LiveSessionAdapter {
                 }
             }
         case "session.output_transcript.delta":
+            guard !desktopQuiet, !automaticOutputBlocked else { return }
             guard let fragment = event["delta"] as? String else { return }
             let start = event["start_ms"] as? Double ?? outputEnd
             // Both stamps are on Live's session timeline, so this is the user's wait without clock skew.
@@ -807,7 +1205,11 @@ final class LiveSessionAdapter {
                 emit(.liveFirstSpeech(afterInputMs: Int(start - inputEnd)))
             }
             let speech = speechOutsideWaitBeat(fragment)
-            if start - outputEnd > 1200, !assistantText.isEmpty { finishTranscript() }
+            buttonPresentationText += speech ?? ""
+            if Self.hasSubstantiveSpeech(buttonPresentationText), !backendRunning, !continuationOwed, activeCall == nil {
+                buttonPresentationWatchdog?.cancel()
+                buttonPresentationWatchdog = nil
+            }
             lastOutputAt = Date()
             // Presence speech is heard, not recorded: it never joins a reply, settles a turn or feeds recovery.
             guard let delta = speech, !delta.isEmpty else {
@@ -823,14 +1225,36 @@ final class LiveSessionAdapter {
             }
             outputEnd = event["end_ms"] as? Double ?? start
             farewell?.appendTranscript(delta, at: ProcessInfo.processInfo.systemUptime)
+            refreshBrainState()
             clientBrain?.assistant(delta)
             assistantText += delta
             emit(.event(.assistantTranscriptDelta(itemId: assistantID, delta: delta, spoken: true)))
         case "session.input_transcript.delta":
             guard event["client_event_id"] == nil,
                   (event["end_ms"] as? Double) != (event["start_ms"] as? Double) else { return }
-            guard let delta = event["delta"] as? String else { return }
-            lastInputAt = Date()
+            guard var delta = event["delta"] as? String else { return }
+            if desktopQuiet {
+                let start = event["start_ms"] as? Double ?? inputEnd
+                if let previous = quietInput, start - previous.end <= 1500,
+                   LiveRequestRecovery.incompleteAction(previous.text)
+                    || (LiveRequestRecovery.isNonverbal(previous.text)
+                        && (delta.hasPrefix("ing") || delta.hasPrefix("s]") || delta == "]")) {
+                    let separator = previous.text.last?.isLetter == true && delta.first?.isLetter == true
+                        && !delta.hasPrefix("ing") && !delta.hasPrefix("s]") ? " " : ""
+                    delta = previous.text + separator + delta
+                }
+                quietInput = (delta, event["end_ms"] as? Double ?? start)
+                if Self.desktopBackchannel(delta) || LiveRequestRecovery.incompleteAction(delta) {
+                    trace("desktop_input_non_request")
+                    return
+                }
+                quietInput = nil
+            }
+            if !Self.desktopBackchannel(delta) { cancelEmailOpening(reason: "user_request") }
+            if desktopQuiet, Self.desktopBackchannel(delta) { return }
+            let resumesDesktopVoice = desktopQuiet
+            silentInputWatchdog?.cancel()
+            lastInputAt = telemetryNow()
             let start = event["start_ms"] as? Double ?? inputEnd
             let suffix = delta.lowercased().trimmingCharacters(in: .whitespacesAndNewlines)
                 .trimmingCharacters(in: .punctuationCharacters)
@@ -839,10 +1263,30 @@ final class LiveSessionAdapter {
                 && lastSettledInput.lowercased().trimmingCharacters(in: .whitespacesAndNewlines).hasSuffix("go")
                 && suffix == "ahead"
             if finishesAssent { inputText = lastSettledInput + " " }
-            if inputText.isEmpty || start - inputEnd > 1000 {
+            let newIntent = LiveRequestRecovery.isFeedback(delta) || LiveRequestRecovery.requiresQueueAction(delta)
+                || LiveRequestRecovery.isQuestion(delta) || LiveRequestRecovery.isCorrection(delta)
+            let answered = !speechAfterInput.isEmpty || turnsWithTools.contains(inputTurn) || resolvedInputTurns.contains(inputTurn)
+            let unfinishedPrefix = LiveRequestRecovery.hasUnfinishedAuthorizationPrefix(authorizationText)
+            let acknowledgment = LiveRequestRecovery.isBackchannel(delta)
+            let backchannel = finalizedInput && !authorizationText.isEmpty && !inputText.isEmpty
+                && !answered && acknowledgment
+            let startsTurn = resumesDesktopVoice || inputText.isEmpty || (finalizedInput && acknowledgment && !backchannel)
+                || (!finishesAssent && !unfinishedPrefix && !backchannel
+                    && ((finalizedInput && (newIntent || (answered && start - inputEnd > 1000)
+                        || (start - inputEnd > 5000 && !Self.unfinishedReplyDictation(authorizationText))))
+                        || (newIntent && start - inputEnd > 1000)))
+            if startsTurn {
+                releaseResultPresentation(turn: inputTurn, reason: "new_user_request")
+                if speechIsCurrent != nil {
+                    speechRequest = nil
+                    speechIsCurrent = nil
+                }
+                if queueActionRecovery?.finished == false { trace("queue_action_superseded") }
                 finishTranscript()
                 // Caption pauses and backchannels do not finish the user's authorization.
-                if authorizationWasAnswered() { authorizationText = "" }
+                // A new request cannot inherit permission to repeat an earlier failed write.
+                authorizationText = ""
+                sourceInquiryTurn = nil
                 completedDelegation = nil
                 recoverySpeech = ""
                 speechAfterInput = ""
@@ -853,20 +1297,39 @@ final class LiveSessionAdapter {
                 inputID = UUID().uuidString
                 inputText = ""
                 inputTurn += 1
+                if resumesDesktopVoice {
+                    desktopQuiet = false
+                    append("A new spoken request begins now. Answer only this request using the current selected item; do not resume earlier presentations or desktop action receipts.", type: "session.instructions.append")
+                    trace("desktop_voice_resumed")
+                }
                 if clockAppendedAt != nil { appendClock() }
                 // A presence line already requested may still be spoken; it keeps being recognised.
                 waitBeatsSpoken = 0
-                trace("input_started")
                 inputTurns.append((inputTurn, start))
                 if !authorizationText.isEmpty { authorizationText += " " }
                 emit(.liveUserActivity)
+                trace("input_started")
+            }
+            if finalizedInput, !startsTurn, inputText.last?.isWhitespace == false,
+               delta.first.map({ $0.isLetter || $0.isNumber }) == true {
+                inputText += " "
             }
             finalizedInput = false
             inputEnd = event["end_ms"] as? Double ?? start
             inputText += delta
-            authorizationText += delta
-            refreshBrainState()
-            clientBrain?.user(authorizationText, turn: inputTurn)
+            if !Self.desktopBackchannel(inputText), !LiveRequestRecovery.incompleteAction(inputText) {
+                allowRequestedSpeech()
+            }
+            if !backchannel {
+                authorizationText = inputText
+                refreshBrainState()
+                clientBrain?.user(authorizationText, turn: inputTurn, finalized: false)
+                if clientBrain?.holdsFeedDecision == true { cancelPreparedEmail() }
+                if clientBrain?.needsSelectedSource == true, sourceInquiryTurn != inputTurn {
+                    sourceInquiryTurn = inputTurn
+                    append("Do not answer this source-content question from the summary. The client is reading the selected email. Wait for its grounded answer; do not infer that omitted details are absent, advance the feed, or ask for disposition.", type: "session.instructions.append")
+                }
+            } else { trace("queue_action_backchannel_preserved") }
             emit(.liveInputText(inputText))
             inputFinalizer?.cancel()
             let settle = LiveFastAction.parse(inputText) != nil || answersPendingOffer?(inputText) == true
@@ -874,30 +1337,75 @@ final class LiveSessionAdapter {
             inputFinalizer = Task { [weak self] in
                 try? await Task.sleep(for: settle)
                 guard !Task.isCancelled, let self else { return }
+                if SpokenCommand.match(self.inputText) == .resetCall {
+                    self.close()
+                    self.emit(.liveResetRequested)
+                    return
+                }
+                if SpokenCommand.explicitlyEndsSession(self.inputText) {
+                    let text = self.inputText
+                    self.trace("explicit_session_exit")
+                    self.close()
+                    self.emit(.liveEndRequested(text))
+                    return
+                }
                 self.finalizedInput = true
+                self.clientBrain?.finalizeUser(turn: self.inputTurn)
+                self.diagnostics?.record(.turnTransition, ["transition": "calendar_input_settled",
+                    "input_turn": String(self.inputTurn), "input_finalized": "true"])
                 if Self.explicitlyRequestsBackground(self.inputText) {
                     self.backgroundRequestTurns.insert(self.inputTurn)
                 }
                 if !self.turnsWithTools.contains(self.inputTurn),
                    LiveRequestRecovery.isBackchannel(self.authorizationText) {
                     self.resolvedInputTurns.insert(self.inputTurn)
+                    if !self.backendRunning, !self.preparedSpeechPending {
+                        self.append("The latest sound is a backchannel, not a request. Stay quiet. Do not recap, paraphrase, circle back to an email, ask for disposition, or revive earlier content. A later explicit recap must be delegated to read the current source.", type: "session.instructions.append")
+                        self.trace("backchannel_recap_not_requested")
+                    }
                 }
-                if !self.turnsWithQueueActions.contains(self.inputTurn),
-                   !self.resolvedInputTurns.contains(self.inputTurn) {
+                #if targetEnvironment(macCatalyst)
+                let needsRecovery = LiveRequestRecovery.requiresQueueAction(self.authorizationText)
+                #else
+                // Preserve the phone's unanswered-turn recovery while desktop actions require explicit intent.
+                let needsRecovery = !LiveRequestRecovery.isFeedback(self.authorizationText)
+                #endif
+                if needsRecovery,
+                   !self.turnsWithQueueActions.contains(self.inputTurn),
+                   !self.resolvedInputTurns.contains(self.inputTurn), self.queueActionRecovery == nil {
                     self.queueActionRecovery = LiveQueueActionRecovery(now: ProcessInfo.processInfo.systemUptime)
+                    self.trace("queue_action_armed_explicit_request")
+                } else if !self.turnsWithQueueActions.contains(self.inputTurn) {
+                    self.trace(LiveRequestRecovery.isFeedback(self.authorizationText)
+                        ? "queue_action_not_requested_feedback" : "queue_action_not_requested")
                 }
                 if LiveRequestRecovery.isQuestion(self.authorizationText) { self.questionTurn = self.inputTurn }
                 self.trace("input_settled")
+                if let window = self.calendarWindow {
+                    self.append(window.rangeExplanation + " Use each event date's own daylight-saving offset. Calendar availability and scheduling replies must use this range, never an email's timestamp.",
+                        type: "session.thinking.append", awaitingAcknowledgement: false)
+                }
                 self.lastSettledInput = self.inputText
                 self.emit(.liveInputFinished(self.inputText))
-                self.inputText = ""
                 if self.clientBrain != nil {
                     for (id, turn) in self.delegationTurns where turn == 0 {
                         self.delegationTurns[id] = self.inputTurn
                         self.emit(.liveDelegation(id, userTurn: self.inputTurn))
                     }
                 }
-                self.clientBrain?.settle(turn: self.inputTurn)
+                if let brain = self.clientBrain, brain.needsSelectedSource,
+                   !self.resolvedInputTurns.contains(self.inputTurn),
+                   !self.delegationTurns.values.contains(self.inputTurn) {
+                    let id = "source-inquiry-" + UUID().uuidString
+                    self.delegationTurns[id] = self.inputTurn
+                    self.emit(.liveDelegation(id, userTurn: self.inputTurn))
+                    brain.begin(id, live: false, turn: self.inputTurn)
+                    self.trace("selected_source_delegated", delegation: id)
+                }
+                if !LiveRequestRecovery.isBackchannel(self.authorizationText), !LiveRequestRecovery.incompleteAction(self.authorizationText) {
+                    self.clientBrain?.settle(turn: self.inputTurn)
+                }
+                self.watchSilentInput()
                 self.emitIdleIfSettled()
                 self.emitUnworkedTurnIfSettled()
             }
@@ -916,6 +1424,7 @@ final class LiveSessionAdapter {
                                code: error["code"] as? String)))
         case "session.closed":
             closed = true
+            silentInputWatchdog?.cancel()
             inputFinalizer?.cancel()
             finishTranscript()
             emit(.closed(reason: "Live session closed"))
@@ -927,6 +1436,14 @@ final class LiveSessionAdapter {
         guard activeCall == nil, activeFastCall == nil, !calls.isEmpty else { return }
         let call = calls.removeFirst()
         activeCall = call
+        if LiveWriteTarget.requiresCurrentRequest(call.name),
+           delegationTurns[call.delegation] != inputTurn || LiveRequestRecovery.isFeedback(inputText)
+            || LiveRequestRecovery.isBackchannel(inputText) || LiveRequestRecovery.incompleteAction(inputText) || !finalizedInput {
+            trace("write_request_superseded", call: call.id, delegation: call.delegation)
+            outbound(["type": "conversation.item.create", "item": ["type": "function_call_output",
+                "call_id": call.id, "output": "Not executed: this action belongs to an earlier request or the current request is feedback. Do not revive it, retry it, or advance the feed. Handle only the user's latest request."]])
+            return
+        }
         if presentationDelegations.contains(call.delegation),
            !["gmail_get_message", "gmail_get_thread", "get_message", "get_thread"].contains(call.name) {
             outbound(["type": "conversation.item.create", "item": ["type": "function_call_output",
@@ -948,6 +1465,7 @@ final class LiveSessionAdapter {
         }
         if let turn = delegationTurns[call.delegation],
            backgroundRequestTurns.contains(turn), !backgroundStartedTurns.contains(turn),
+           call.name != UserFeedbackTool.name,
            call.name != "dispatch" && call.name != "dispatch_command" {
             RealtimeLog.log("liveBackground: refused inline \(call.name) before dispatch")
             outbound(["type": "conversation.item.create", "item": ["type": "function_call_output",
@@ -974,6 +1492,13 @@ final class LiveSessionAdapter {
         }
         if delegationTurns[call.delegation] == inputTurn { authorizationText = "" }
         trace("tool_started", call: call.id, delegation: call.delegation)
+        toolStartedAt[call.id] = ProcessInfo.processInfo.systemUptime
+        var fields = ["call_id": call.id, "tool": call.name, "delegation_id": call.delegation,
+                      "turn_id": (historyIDForTurn?(delegationTurns[call.delegation] ?? inputTurn) ?? String(delegationTurns[call.delegation] ?? inputTurn))]
+        if let target = VoiceDiagnostics.targetIdentity(arguments: call.arguments) {
+            fields["target_hash"] = diagnostics?.target(target)
+        }
+        diagnostics?.record(.toolStarted, fields)
         armCallWatchdog(for: call)
         emit(.liveFunction(call))
     }
@@ -997,6 +1522,7 @@ final class LiveSessionAdapter {
         guard farewell == nil, continuationOwed, !backendRunning, activeCall == nil, activeFastCall == nil, calls.isEmpty else { return }
         flushFunctionOutputs()
         continuationOwed = false
+        trace("continuation_resumed", delegation: continuationDelegation)
         backendStarting = true
         send(["type": "response.create", "event_id": UUID().uuidString])
     }
@@ -1008,19 +1534,39 @@ final class LiveSessionAdapter {
     }
 
     private func elapsed(since date: Date?) -> Int {
-        date.map { Int(Date().timeIntervalSince($0) * 1000) } ?? -1
+        date.map { max(0, Int(telemetryNow().timeIntervalSince($0) * 1000)) } ?? -1
+    }
+
+    private static func unfinishedReplyDictation(_ text: String) -> Bool {
+        text.range(of: #"(?i)\b(?:reply|respond|draft|write back)\b.{0,50}\b(?:saying|say|with|that|tell)\b"#, options: .regularExpression) != nil
     }
 
     private func flushSpeech() {
+        guard !desktopQuiet else { speechRequest = nil; return }
+        guard !automaticSpeech || narrationMode.automaticNarration else { speechRequest = nil; return }
         guard pendingContext.isEmpty, let request = speechRequest else { return }
+        if !emailOpeningCommitted, let resolve = emailOpeningResolver {
+            guard let latest = resolve() else { cancelEmailOpening(reason: "selection_or_profile_changed"); return }
+            if latest != emailOpeningSelected {
+                emailOpeningSelected = latest
+                logEmailOpening("selected_at_commit", latest)
+                append(latest.line, type: "session.thinking.append")
+                return
+            }
+            emailOpeningCommitted = true
+            logEmailOpening("speech_requested", latest)
+        }
+        let current = speechIsCurrent?() != false
         speechRequest = nil
         preparedSpeechPending = false
+        guard current else { return }
         speechRequestedAt = ProcessInfo.processInfo.systemUptime
+        diagnostics?.record(.speechRequested, ["engine": "live", "turn_id": historyIDForTurn?(inputTurn) ?? String(inputTurn), "phase": "scheduled", "narration_mode": narrationMode.rawValue])
         append(request, type: "session.commentary.append")
     }
 
     func observePlayback(_ level: Double) {
-        guard !closed else { return }
+        guard !closed, !desktopQuiet, !automaticOutputBlocked else { introduceAwayIfSettled(); return }
         let farewellFinished = farewell?.observePlayback(
             level, at: ProcessInfo.processInfo.systemUptime) == true
         if level > 0.003 {
@@ -1028,25 +1574,43 @@ final class LiveSessionAdapter {
             if !audible {
                 audible = true
                 speechRequestedAt = nil
+                if emailOpeningResolver != nil {
+                    emailOpeningPlayed = true
+                    logEmailOpening("playback_started", emailOpeningResolver?())
+                }
+                let playback = (UUID().uuidString, assistantText.isEmpty ? nil : assistantID)
+                observedPlayback = playback
+                onPlaybackBoundary?(playback.0, playback.1, "started")
                 emit(.event(.outputAudioStarted))
             }
         } else if audible && Date().timeIntervalSince(lastAudio) > 0.8 {
             audible = false
+            finishObservedPlayback(phase: "stopped")
             finishTranscript()
             emit(.event(.outputAudioStopped))
+            refreshEmailOpening()
         }
         emitQueueActionRecoveryIfSettled()
         emitIdleIfSettled()
         emitUnworkedTurnIfSettled()
         speakWaitBeatIfOverdue()
         if farewellFinished { emit(.liveFarewellFinished) }
+        introduceAwayIfSettled()
+    }
+
+    private func finishObservedPlayback(phase: String) {
+        guard let playback = observedPlayback else { return }
+        observedPlayback = nil
+        onPlaybackBoundary?(playback.id, playback.item, phase)
     }
 
     /// Live says nothing while delegated work runs, so after a quiet stretch the user hears one presence line.
     private func speakWaitBeatIfOverdue() {
+        guard !desktopQuiet, narrationMode.automaticNarration else { return }
         let working = backendRunning || activeCall != nil || activeFastCall != nil || !calls.isEmpty
             || continuationOwed || !pendingFunctionOutputs.isEmpty
         guard started, !closed, farewell == nil, working, finalizedInput, inputTurn > 0,
+              fastResults[inputTurn] == nil,
               delegationTurns.values.contains(inputTurn),
               recoveryRequests[inputTurn] == nil || turnsWithTools.contains(inputTurn),
               !backgroundRequestTurns.contains(inputTurn), !backgroundStartedTurns.contains(inputTurn),
@@ -1131,7 +1695,104 @@ final class LiveSessionAdapter {
         return found
     }
 
+    private var inputNeedsResponse: Bool {
+        finalizedInput && !closed && farewell == nil && !authorizationText.isEmpty
+            && !LiveRequestRecovery.isBackchannel(authorizationText) && !LiveRequestRecovery.incompleteAction(authorizationText)
+            && !resolvedInputTurns.contains(inputTurn) && !turnsWithTools.contains(inputTurn)
+            && locallyAcceptedInputs[inputTurn] == nil
+            && (!Self.hasSubstantiveSpeech(speechAfterInput)
+                || FullDuplexVoiceClient.announcesLookup(FullDuplexVoiceClient.normalize(speechAfterInput)))
+    }
+
+    private func watchSilentInput() {
+        silentInputWatchdog?.cancel()
+        guard inputNeedsResponse else { return }
+        let turn = inputTurn
+        trace("silent_input_armed")
+        silentInputWatchdog = Task { [weak self] in
+            guard let self else { return }
+            do { try await Task.sleep(for: .seconds(silentInputRecoveryDelay)) } catch { return }
+            guard inputTurn == turn, inputNeedsResponse else { return }
+            if let clientBrain, !backendRunning, activeCall == nil, activeFastCall == nil,
+               calls.isEmpty, !continuationOwed, !delegationTurns.values.contains(turn),
+               !LiveRequestRecovery.hasUnfinishedAuthorizationPrefix(authorizationText) {
+                let id = "unanswered-" + UUID().uuidString
+                delegationTurns[id] = turn
+                emit(.liveDelegation(id, userTurn: turn))
+                refreshBrainState()
+                clientBrain.observe("The settled user request has received no substantive response or tool action. Resolve only that request, including negations and corrections. A saved-command name requires a current commands lookup; disabled or missing commands require an explanation. This recovery supplies no authorization and must never replay a completed action. Ask a concrete clarification if intent is ambiguous.")
+                clientBrain.begin(id, live: false, turn: turn)
+                clientBrain.settle(turn: turn)
+                trace("silent_input_delegated", delegation: id)
+            }
+            do { try await Task.sleep(for: .seconds(silentInputBound)) } catch { return }
+            guard inputTurn == turn, inputNeedsResponse, !backendRunning,
+                  activeCall == nil, activeFastCall == nil, calls.isEmpty else { return }
+            resolvedInputTurns.insert(turn)
+            stopQueueActionRecovery()
+            trace("silent_input_unanswered")
+            emit(.event(.error(message: "Jo didn't resolve that request. No action was started for it. Please try again or open Commands to inspect the saved command.", code: "live_input_unanswered")))
+        }
+    }
+
+    static func hasSubstantiveSpeech(_ text: String) -> Bool {
+        let words = text.lowercased().components(separatedBy: CharacterSet.letters.inverted).filter { !$0.isEmpty }
+        let filler = acknowledgementWords.union(["one", "sec", "second", "moment", "just", "please", "hold", "on", "working"])
+        return !words.isEmpty && !words.allSatisfy { filler.contains($0) }
+    }
+
+    private func watchButtonPresentation(turn: Int) {
+        buttonPresentationWatchdog?.cancel()
+        buttonPresentationText = ""
+        buttonPresentationWatchdog = Task { [weak self] in
+            guard let self else { return }
+            do { try await Task.sleep(for: .seconds(buttonPresentationBound)) } catch { return }
+            guard !closed, inputTurn == turn else { return }
+            trace("button_presentation_timeout")
+            releaseResultPresentation(turn: turn, reason: "presentation_timeout")
+            cancelPreparedEmail()
+            emit(.event(.error(message: "The action returned, but Jo's spoken continuation did not arrive. Check its result in Live Activity; you can continue with the feed buttons. The action will not be repeated.", code: "live_button_presentation_timeout")))
+        }
+    }
+
+    private func releaseResultPresentation(turn: Int, reason: String) {
+        let owners = presentationDelegations.filter { delegationTurns[$0] == turn }
+        guard !owners.isEmpty else { return }
+        if resultPresentationState?.turn == turn { resultPresentationState = nil }
+        trace("presentation_released_" + reason)
+        abandonedPresentations.formUnion(owners)
+        presentationDelegations.subtract(owners)
+        clientBrain?.cancelPresentation(delegations: owners)
+        let active = activeCall.map { owners.contains($0.delegation) } == true
+        if active, let call = activeCall {
+            releasedCalls.insert(call.id)
+            activeCall = nil
+            callWatchdog?.cancel(); callWatchdog = nil
+        }
+        for call in calls where owners.contains(call.delegation) { releasedCalls.insert(call.id) }
+        calls.removeAll { owners.contains($0.delegation) }
+        runningResponses = runningResponses.filter { !owners.contains(responseDelegations[$0] ?? "") }
+        if owners.contains(continuationDelegation ?? "") {
+            continuationOwed = false
+            continuationDelegation = nil
+            pendingFunctionOutputs.removeAll()
+            backendStarting = false
+        }
+        if turn == inputTurn { buttonPresentationWatchdog?.cancel(); buttonPresentationWatchdog = nil }
+    }
+
     private func trace(_ transition: String, call: String? = nil, delegation: String? = nil) {
+        var fields = ["transition": transition, "turn_id": historyIDForTurn?(inputTurn) ?? String(inputTurn),
+                      "pending_calls": String(calls.count), "pending_responses": String(runningResponses.count),
+                      "pending_context": String(pendingContext.count), "backend_starting": String(backendStarting),
+                      "active_call": activeCall?.id ?? "none", "active_fast_call": activeFastCall?.id ?? "none",
+                      "input_finalized": String(finalizedInput), "speech_pending": String(speechRequest != nil),
+                      "continuation_owed": String(continuationOwed), "continuation_owner": continuationDelegation ?? "none",
+                      "pending_phase": fastResults[inputTurn] == nil ? "action_or_answer" : "result_presentation",
+                      "button_block_reason": buttonActionBlockReason ?? "none"]
+        fields["call_id"] = call
+        fields["delegation_id"] = delegation
+        diagnostics?.record(transition.hasPrefix("queue_action") ? .queueRecovery : .turnTransition, fields)
         RealtimeLog.log("liveTurn: \(transition) uptime=\(ProcessInfo.processInfo.systemUptime) turn=\(inputTurn) delegation=\(delegation ?? "none") call=\(call ?? "none") active=\(activeCall?.id ?? "none") fast=\(activeFastCall?.id ?? "none") backend=\(runningResponses.count) starting=\(backendStarting) queued=\(calls.count) context=\(pendingContext.count)")
     }
 
@@ -1202,7 +1863,12 @@ final class LiveSessionAdapter {
     }
 
     func close() {
+        cancelEmailOpening(reason: "session_closed")
+        silentInputWatchdog?.cancel()
+        buttonPresentationWatchdog?.cancel()
         guard !closed else { return }
+        finishObservedPlayback(phase: "closed")
+        finishTranscript()
         trace("closed")
         closed = true
         recoveryOutput.removeAll()

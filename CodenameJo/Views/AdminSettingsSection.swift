@@ -13,8 +13,7 @@ import SwiftUI
 /// went. Only the dial timing is left.
 ///
 /// **`Mail` went too.** Thread grouping, suggested actions and the queue's automatic
-/// start are the defaults now, and the signature stays off unless a profile already
-/// turned it on.
+/// start are the defaults now. The signature toggle lives in Settings → Sending.
 ///
 /// **Record calls left on 2026-08-18 and Voice notes followed it**, both now Settings →
 /// **Voice** on every account (`ProfileView.voiceSection`). They failed the test the two
@@ -37,12 +36,30 @@ struct AdminSection<Interactor: ViewWithModelLifecycleObserver<AdminSectionViewM
         Section {
             ProfileDossierAdminComponent.make()
             dialTimingRow
+            handsFreeStartRow
         } header: {
             SettingsRow.header("Admin")
         } footer: {
             SettingsRow.footer("Debug builds only.")
         }
         .bind(observer: interactor, viewModel: viewModel)
+    }
+
+    /// What each "Start Jo" saw.
+    private var handsFreeStartRow: some View {
+        NavigationLink {
+            AdminDetailList(title: "Siri starts") {
+                #if !targetEnvironment(macCatalyst)
+            HandsFreeStartSection()
+            #endif
+            }
+        } label: {
+            SettingsRow.label(
+                "Siri starts",
+                icon: "lock.iphone",
+                detail: "What each \"Start Jo\" saw."
+            )
+        }
     }
 
     /// The last dial's timing, one push away.

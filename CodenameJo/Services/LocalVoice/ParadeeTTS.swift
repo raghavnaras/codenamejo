@@ -1,3 +1,4 @@
+#if !targetEnvironment(macCatalyst)
 import FluidAudio
 import Foundation
 #if canImport(OnnxRuntimeBindings)
@@ -131,3 +132,5 @@ actor ParadeeTTS {
         return destination
     }
 }
+
+#endif
