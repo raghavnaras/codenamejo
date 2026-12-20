@@ -1,0 +1,1 @@
+- [Limrun iOS build](limrun-ios-build.md) — use Xcode 27 for iOS 27 SDK APIs; ONNX Runtime SwiftPM repo was 404 so local Paradee voice is compile-guarded.

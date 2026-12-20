@@ -1,7 +1,9 @@
 #if !targetEnvironment(macCatalyst)
 import FluidAudio
 import Foundation
+#if canImport(OnnxRuntimeBindings)
 import OnnxRuntimeBindings
+#endif
 
 /// Paradee-8M (Kokoro-82M's af_heart distilled, Apache-2.0) as int8 ONNX on the CPU.
 /// Model and lexicon download on first use, then it needs no network; G2P is FluidAudio's, re-contracted to Misaki.
@@ -14,13 +16,20 @@ actor ParadeeTTS {
     static let sampleRate: Double = 24_000
     private static let repo = "https://huggingface.co/sahilmahendrakar/Paradee-8M-v1.0/resolve/v1.0/"
     private static let maxPhonemes = 510
+#if canImport(OnnxRuntimeBindings)
     private var session: ORTSession?
+#endif
     private var vocab: [Character: Int64] = [:]
     private var phonemizer: StyleTTS2Phonemizer?
 
+#if canImport(OnnxRuntimeBindings)
     var isReady: Bool { session != nil }
+#else
+    var isReady: Bool { false }
+#endif
 
     func initialize() async throws {
+#if canImport(OnnxRuntimeBindings)
         guard session == nil else { return }
         let started = Date()
         let directory = try FileManager.default.url(for: .applicationSupportDirectory, in: .userDomainMask,
@@ -45,6 +54,9 @@ actor ParadeeTTS {
         try options.setIntraOpNumThreads(1)
         session = try ORTSession(env: ORTEnv(loggingLevel: .warning), modelPath: model.path, sessionOptions: options)
         RealtimeLog.log("local-voice: paradee ready in \(Int(Date().timeIntervalSince(started) * 1000)) ms")
+#else
+        throw Failure(reason: "Local Paradee voice is temporarily disabled because ONNX Runtime is unavailable.")
+#endif
     }
 
     /// One phoneme chunk per sentence (long sentences split at a space), in speaking order.
@@ -67,6 +79,7 @@ actor ParadeeTTS {
 
     /// 24 kHz mono samples for one phoneme chunk.
     func synthesize(phonemes: String, speed: Float = 1) throws -> [Float] {
+#if canImport(OnnxRuntimeBindings)
         guard let session else { throw Failure(reason: "Paradee isn't ready.") }
         let started = Date()
         var ids: [Int64] = [0] + phonemes.compactMap { vocab[$0] }.prefix(Self.maxPhonemes) + [0]
@@ -85,6 +98,9 @@ actor ParadeeTTS {
         RealtimeLog.log(String(format: "local-voice: paradee %.2fs audio in %.2fs",
                                Double(samples.count) / Self.sampleRate, Date().timeIntervalSince(started)))
         return samples
+#else
+        throw Failure(reason: "Local Paradee voice is temporarily disabled because ONNX Runtime is unavailable.")
+#endif
     }
 
     /// StyleTTS2Phonemizer expands Misaki's diphthong shorthand and spaces out punctuation;
