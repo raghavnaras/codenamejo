@@ -38,15 +38,14 @@ APP_BUNDLE_ID = com.codenamejo.limrun
 CONFIG
 
 # Use Xcode 27 so the iOS 27 SDK APIs in LocalModel.swift compile. Limrun
-# generates the ignored .xcodeproj from project.yml on the remote Mac before building.
+# generates the ignored .xcodeproj from project.yml on the remote Mac before building,
+# and applies ad-hoc signing (CODE_SIGN_IDENTITY=-) so simulator Keychain entitlements work.
 lim xcode use xcode@27
 lim xcode build . \
   --scheme CodenameJo \
   --configuration Debug \
   --ios \
   --hot-reload \
-  --build-setting CODE_SIGNING_ALLOWED=NO \
-  --build-setting CODE_SIGNING_REQUIRED=NO \
   --ignore '(^|/)\.env($|/)' \
   --ignore '(^|/)\.env\.local($|/)' \
   --ignore '(^|/)tools/limrun-preview($|/)'
