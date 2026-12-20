@@ -23,6 +23,7 @@ final class LivePromptTests: XCTestCase {
         let speaker = try XCTUnwrap(configs.session["instructions"] as? String)
         XCTAssertTrue(speaker.contains("send SMS/iMessage texts"))
         XCTAssertTrue(speaker.contains("The application may execute an exact completed"))
+        XCTAssertEqual(configs.session["model"] as? String, LivePrompt.speakerModel)
         XCTAssertEqual(configs.session["delegation"] as? [String: String], ["type": "client"])
     }
 
