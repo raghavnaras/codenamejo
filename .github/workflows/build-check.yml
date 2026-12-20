@@ -1,0 +1,63 @@
+name: iOS build and tests
+
+on:
+  pull_request:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ios-build-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-and-test:
+    name: Build and test on iOS Simulator
+    runs-on: macos-26
+    timeout-minutes: 90
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Select Xcode 26.4
+        uses: maxim-lobanov/setup-xcode@v1
+        with:
+          xcode-version: "26.4"
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - name: Create simulator-only build configuration
+        run: |
+          printf '%s\n' \
+            'DEVELOPMENT_TEAM =' \
+            'APP_BUNDLE_ID = com.codenamejo.ci' \
+            > Config/Local.xcconfig
+
+      - name: Generate Xcode project
+        run: xcodegen generate
+
+      - name: Run unit tests
+        run: |
+          xcodebuild test \
+            -project CodenameJo.xcodeproj \
+            -scheme CodenameJo \
+            -destination 'platform=iOS Simulator,name=iPhone 17,OS=latest' \
+            -parallel-testing-enabled NO \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO
+
+      - name: Run UI tests
+        run: |
+          xcodebuild test \
+            -project CodenameJo.xcodeproj \
+            -scheme CodenameJoUITests \
+            -destination 'platform=iOS Simulator,name=iPhone 17,OS=latest' \
+            -parallel-testing-enabled NO \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO
