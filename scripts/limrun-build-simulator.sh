@@ -48,4 +48,5 @@ lim xcode build . \
   --build-setting CODE_SIGNING_ALLOWED=NO \
   --build-setting CODE_SIGNING_REQUIRED=NO \
   --ignore '(^|/)\.env($|/)' \
-  --ignore '(^|/)\.env\.local($|/)'
+  --ignore '(^|/)\.env\.local($|/)' \
+  --ignore '(^|/)tools/limrun-preview($|/)'

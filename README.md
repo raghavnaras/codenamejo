@@ -125,15 +125,13 @@ builds it on a cloud Mac and streams an iOS simulator in a browser.
 
 1. Add a Limrun API key as the `LIM_API_KEY` secret in Replit. Do not commit it or
    put it in a project file.
-2. In the Replit Shell, run:
+2. Click **Run** in Replit (or run `bash scripts/limrun-build-simulator.sh` in the
+   Shell) to stream the live iOS simulator directly inside Replit's Preview pane.
 
-   ```sh
-   bash scripts/limrun-build-simulator.sh
-   ```
-
-The script uses the Limrun CLI, selects Xcode 27, builds the `CodenameJo` scheme,
-and starts or reuses an attached simulator. Open the Console URL printed by Limrun
-to view and control it. Re-run the script after Swift changes; hot reload keeps
+The preview wrapper in `tools/limrun-preview/` embeds Limrun's live simulator viewer
+with buttons to rebuild/hot-reload after Swift edits and stop cloud instances when done.
+The build script uses the Limrun CLI, selects Xcode 27, builds the `CodenameJo` scheme,
+and starts or reuses an attached simulator. Re-run after Swift changes; hot reload keeps
 the simulator state when possible.
 
 The script uses temporary simulator-only signing settings and restores any local

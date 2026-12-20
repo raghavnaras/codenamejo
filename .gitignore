@@ -20,3 +20,7 @@ Config/Local.xcconfig
 # Local Claude Code state and agent worktrees; project skills are shared.
 .claude/*
 !.claude/skills/
+
+# Replit Limrun preview wrapper build artifacts
+tools/limrun-preview/node_modules/
+tools/limrun-preview/dist/
