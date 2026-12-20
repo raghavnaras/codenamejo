@@ -131,7 +131,7 @@ builds it on a cloud Mac and streams an iOS simulator in a browser.
    bash scripts/limrun-build-simulator.sh
    ```
 
-The script uses the Limrun CLI, pins Xcode 26.4, builds the `CodenameJo` scheme,
+The script uses the Limrun CLI, selects Xcode 27, builds the `CodenameJo` scheme,
 and starts or reuses an attached simulator. Open the Console URL printed by Limrun
 to view and control it. Re-run the script after Swift changes; hot reload keeps
 the simulator state when possible.

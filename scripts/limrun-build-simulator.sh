@@ -37,9 +37,9 @@ DEVELOPMENT_TEAM =
 APP_BUNDLE_ID = com.codenamejo.limrun
 CONFIG
 
-# Match the repository's macOS CI Xcode version. Limrun generates the ignored
-# .xcodeproj from project.yml on the remote Mac before building.
-lim xcode use xcode@26.4
+# Use Xcode 27 so the iOS 27 SDK APIs in LocalModel.swift compile. Limrun
+# generates the ignored .xcodeproj from project.yml on the remote Mac before building.
+lim xcode use xcode@27
 lim xcode build . \
   --scheme CodenameJo \
   --configuration Debug \

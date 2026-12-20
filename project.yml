@@ -110,9 +110,11 @@ packages:
   FluidAudio:
     url: https://github.com/FluidInference/FluidAudio
     revision: 04e363c29d9a754022d602d6fe1468ab80a0f705
-  onnxruntime:
-    url: https://github.com/microsoft/onnxruntime-swift-package-manager
-    exactVersion: 1.24.2
+  # Temporarily commented out because github.com/microsoft/onnxruntime-swift-package-manager
+  # is returning 404. ParadeeTTS compiles with #if canImport(OnnxRuntimeBindings) until restored.
+  # onnxruntime:
+  #   url: https://github.com/microsoft/onnxruntime-swift-package-manager
+  #   exactVersion: 1.24.2
   #
   # Two packages are deliberately absent, both gone with **D28**. (`FluidAudio`
   # went on 2026-08-07 with the turn-based voice path and its Supertonic-3 and
@@ -175,7 +177,7 @@ targets:
       - package: Factory
         product: FactoryKit
       - package: FluidAudio
-      - package: onnxruntime
+      # - package: onnxruntime  # Disabled while microsoft/onnxruntime-swift-package-manager is 404
       - package: mlx-swift-lm
         product: MLXLLM
       - package: mlx-swift-lm
