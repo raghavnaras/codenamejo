@@ -118,6 +118,33 @@ the key, so a reinstall asks for it again.
 xcodebuild -scheme CodenameJo -destination 'platform=iOS Simulator,name=iPhone 17' test
 ```
 
+## Run on a Limrun cloud simulator
+
+Replit runs this project on Linux, so it cannot launch the iOS app locally. Limrun
+builds it on a cloud Mac and streams an iOS simulator in a browser.
+
+1. Add a Limrun API key as the `LIM_API_KEY` secret in Replit. Do not commit it or
+   put it in a project file.
+2. In the Replit Shell, run:
+
+   ```sh
+   bash scripts/limrun-build-simulator.sh
+   ```
+
+The script uses the Limrun CLI, pins Xcode 26.4, builds the `CodenameJo` scheme,
+and starts or reuses an attached simulator. Open the Console URL printed by Limrun
+to view and control it. Re-run the script after Swift changes; hot reload keeps
+the simulator state when possible.
+
+The script uses temporary simulator-only signing settings and restores any local
+`Config/Local.xcconfig` afterward. It excludes `.env` files from source sync. The
+project's ignored `.xcodeproj` is generated remotely from `project.yml`.
+
+This tests in a cloud simulator, not on a physical iPhone. Limrun uploads the
+project source to its cloud Mac, and cloud builds/simulators may use your
+organization's Limrun resources. When finished, stop the instances with
+`lim ios delete` and `lim xcode delete`.
+
 ## Contributing
 
 Read [PRINCIPLES.md](PRINCIPLES.md) first. Every change in this repository is held to it.
