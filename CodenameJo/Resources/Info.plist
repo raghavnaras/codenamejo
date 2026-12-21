@@ -188,10 +188,7 @@
          to OpenAI and keeps working while the mic is muted to the call. -->
     <key>NSSpeechRecognitionUsageDescription</key>
     <string>Codename Jo transcribes what you say on your device so your words appear as you speak them. The transcription never leaves your phone.</string>
-    <!-- Required by the linked WebRTC audio library, which references camera
-         APIs. Codename Jo is voice-only and does not capture video. Apple requires
-         the purpose string to be present regardless (ITMS-90683). -->
     <key>NSCameraUsageDescription</key>
-    <string>Codename Jo does not use the camera. This permission is required by its real-time audio engine and is never used to capture video.</string>
+    <string>Codename Jo captures live video only while you turn on Video during a voice call. Video frames are sent to OpenAI for that conversation and are not stored by Jo.</string>
 </dict>
 </plist>

@@ -3454,6 +3454,11 @@ final class FullDuplexVoiceClient {
         transport?.setMicGain(gain)
     }
 
+    func setVideoEnabled(_ enabled: Bool) async throws {
+        guard isActive, let transport else { throw CancellationError() }
+        try await transport.setVideoEnabled(enabled)
+    }
+
     /// Fold a fresh stats sample into the live levels.
     private func ingest(_ sample: AudioLevels) {
         levels = sample

@@ -29,10 +29,14 @@ typealias RTCIceServer = LKRTCIceServer
 
 typealias RTCAudioSource = LKRTCAudioSource
 typealias RTCAudioTrack = LKRTCAudioTrack
+typealias RTCVideoSource = LKRTCVideoSource
+typealias RTCVideoTrack = LKRTCVideoTrack
+typealias RTCCameraVideoCapturer = LKRTCCameraVideoCapturer
 typealias RTCMediaStream = LKRTCMediaStream
 typealias RTCMediaStreamTrack = LKRTCMediaStreamTrack
 typealias RTCRtpReceiver = LKRTCRtpReceiver
 typealias RTCRtpTransceiver = LKRTCRtpTransceiver
+typealias RTCRtpTransceiverInit = LKRTCRtpTransceiverInit
 
 // MARK: - Data channel
 

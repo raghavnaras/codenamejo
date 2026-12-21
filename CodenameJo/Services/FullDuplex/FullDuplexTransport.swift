@@ -1,3 +1,4 @@
+import AVFoundation
 import FactoryKit
 import Foundation
 // WebRTC `RTC…` types come from `WebRTCAliases.swift`.
@@ -107,6 +108,12 @@ final class FullDuplexTransport: NSObject {
     private var peerConnection: RTCPeerConnection?
     private var dataChannel: RTCDataChannel?
     private var localAudioTrack: RTCAudioTrack?
+    private var localVideoSource: RTCVideoSource?
+    private var localVideoTrack: RTCVideoTrack?
+    private var cameraCapturer: RTCCameraVideoCapturer?
+    @MainActor private var videoCaptureGeneration = 0
+    @MainActor private var videoCaptureStarting = false
+    @MainActor private var videoCaptureRunning = false
     private var didSignalConnected = false
     /// Events written before the data channel opened, flushed on open.
     private var outbox: [Data] = []
@@ -186,6 +193,22 @@ final class FullDuplexTransport: NSObject {
         micLiveAt = ContinuousClock.now
         RealtimeLog.log("webrtc: local audio track attached — awaiting capture buffers")
 
+        // Reserve an optional send-only video m-line before the offer. The camera
+        // stays stopped until the user taps the in-call video control.
+        let videoSource = factory.videoSource()
+        let videoTrack = factory.videoTrack(with: videoSource, trackId: "local_video")
+        videoTrack.isEnabled = false
+        let videoInit = RTCRtpTransceiverInit()
+        videoInit.direction = .sendOnly
+        guard pc.addTransceiver(with: videoTrack, init: videoInit) != nil else {
+            throw NSError(domain: "FullDuplexTransport", code: -3, userInfo: [
+                NSLocalizedDescriptionKey: "Could not prepare the live video track.",
+            ])
+        }
+        localVideoSource = videoSource
+        localVideoTrack = videoTrack
+        cameraCapturer = RTCCameraVideoCapturer(delegate: videoSource)
+
         // Events channel: transcripts, tool calls, interruption control.
         if let dc = pc.dataChannel(forLabel: "oai-events", configuration: RTCDataChannelConfiguration()) {
             dc.delegate = self
@@ -257,6 +280,115 @@ final class FullDuplexTransport: NSObject {
         // Takes effect on the next buffer; `settled` exists because `RealtimeService` waits on it.
         if let settled { DispatchQueue.main.async { settled() } }
         RealtimeLog.log("webrtc: mic \(muted ? "muted" : "unmuted")")
+    }
+
+    /// Starts or stops camera capture on the already-negotiated send-only track.
+    /// The caller must obtain camera permission before enabling this method.
+    @MainActor
+    func setVideoEnabled(_ enabled: Bool) async throws {
+        guard let cameraCapturer, let localVideoTrack else {
+            if enabled {
+                throw VideoCaptureError.trackUnavailable
+            }
+            return
+        }
+
+        guard enabled else {
+            videoCaptureGeneration &+= 1
+            localVideoTrack.isEnabled = false
+            let shouldStop = videoCaptureRunning || videoCaptureStarting
+            videoCaptureRunning = false
+            videoCaptureStarting = false
+            if shouldStop {
+                await stopCameraCapture(cameraCapturer)
+            }
+            RealtimeLog.log("webrtc: camera sharing stopped")
+            return
+        }
+
+        guard !videoCaptureRunning, !videoCaptureStarting else { return }
+        let device = try Self.rearCamera()
+        let format = try Self.documentCameraFormat(for: device)
+        let generation = videoCaptureGeneration &+ 1
+        videoCaptureGeneration = generation
+        videoCaptureStarting = true
+
+        do {
+            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+                cameraCapturer.startCapture(with: device, format: format, fps: 15) { error in
+                    if let error {
+                        continuation.resume(throwing: error)
+                    } else {
+                        continuation.resume()
+                    }
+                }
+            }
+        } catch {
+            if videoCaptureGeneration == generation {
+                videoCaptureStarting = false
+            }
+            await stopCameraCapture(cameraCapturer)
+            throw error
+        }
+
+        guard videoCaptureGeneration == generation else {
+            await stopCameraCapture(cameraCapturer)
+            throw CancellationError()
+        }
+        videoCaptureStarting = false
+        videoCaptureRunning = true
+        localVideoTrack.isEnabled = true
+        RealtimeLog.log("webrtc: camera sharing started")
+    }
+
+    @MainActor
+    private func stopCameraCapture(_ capturer: RTCCameraVideoCapturer) async {
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            capturer.stopCapture(completionHandler: {
+                continuation.resume()
+            })
+        }
+    }
+
+    private static func rearCamera() throws -> AVCaptureDevice {
+        let devices = RTCCameraVideoCapturer.captureDevices()
+        guard let device = devices.first(where: { $0.position == .back }) ?? devices.first else {
+            throw VideoCaptureError.cameraUnavailable
+        }
+        return device
+    }
+
+    private static func documentCameraFormat(for device: AVCaptureDevice) throws -> AVCaptureDevice.Format {
+        let formats = RTCCameraVideoCapturer.supportedFormats(for: device)
+        let usable = formats.filter { format in
+            format.videoSupportedFrameRateRanges.contains { $0.maxFrameRate >= 15 }
+        }
+        guard let format = usable.max(by: { pixelArea($0) < pixelArea($1) }) else {
+            throw VideoCaptureError.formatUnavailable
+        }
+        return format
+    }
+
+    private static func pixelArea(_ format: AVCaptureDevice.Format) -> Int64 {
+        let dimensions = CMVideoFormatDescriptionGetDimensions(format.formatDescription)
+        return Int64(dimensions.width) * Int64(dimensions.height)
+    }
+
+    private enum VideoCaptureError: LocalizedError {
+        case cameraUnavailable
+        case formatUnavailable
+        case trackUnavailable
+
+        var errorDescription: String? {
+            switch self {
+            case .cameraUnavailable:
+                return "No camera is available on this device."
+            case .formatUnavailable:
+                return "The camera has no supported video format for Jo."
+            case .trackUnavailable:
+                return "The video track is not ready. End the call and try again."
+            }
+        }
     }
 
     /// Scale microphone gain; 1.0 is normal. Attenuating rather than muting keeps a real voice,
@@ -383,6 +515,11 @@ final class FullDuplexTransport: NSObject {
     }
 
     func close(reason: String = "ended") async {
+        do {
+            try await setVideoEnabled(false)
+        } catch {
+            RealtimeLog.log("webrtc: camera stop before close failed — \(error.localizedDescription)")
+        }
         await MainActor.run { [self] in
             inputDriver.stop()
             liveAdapter?.close()
@@ -418,6 +555,11 @@ final class FullDuplexTransport: NSObject {
         }
 #endif
 
+        cameraCapturer?.stopCapture()
+        localVideoTrack?.isEnabled = false
+        cameraCapturer = nil
+        localVideoTrack = nil
+        localVideoSource = nil
         dataChannel?.close()
         peerConnection?.close()
         dataChannel = nil
