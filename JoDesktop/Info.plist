@@ -57,7 +57,7 @@
 	<key>LSRequiresIPhoneOS</key>
 	<true/>
 	<key>NSCameraUsageDescription</key>
-	<string>Codename Jo does not use the camera. This permission is required by its real-time audio engine and is never used to capture video.</string>
+	<string>Codename Jo captures live video only while you turn on Video during a voice call. Video frames are sent to OpenAI for that conversation and are not stored by Jo.</string>
 	<key>NSContactsUsageDescription</key>
 	<string>Codename Jo looks up a contact's phone number when you ask it to text someone by name.</string>
 	<key>NSMicrophoneUsageDescription</key>

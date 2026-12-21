@@ -1083,6 +1083,7 @@ class RealtimeService: ObservableObject {
             // `didEnterBackground`, not the `willResignActive` above it: only this one
             // means the app left the screen, not a Control Centre pull it comes back from.
             observe(UIApplication.didEnterBackgroundNotification) { [weak self] in
+                self?.stopVideoSharingForBackground()
                 self?.beginOffScreenClock()
             },
             // Data protection evicting its key, which is the nearest public signal to a
@@ -1107,6 +1108,34 @@ class RealtimeService: ObservableObject {
                 ConnectionWarmer.warm()
             },
         ]
+    }
+
+    /// A background voice call may continue, but its camera never does.
+    private func stopVideoSharingForBackground() {
+        guard isVideoSharing || isVideoTransitioning, let client = fullDuplex else { return }
+        videoTransitionGeneration &+= 1
+        let generation = videoTransitionGeneration
+        isVideoSharing = false
+        isVideoTransitioning = true
+        Task { [weak self, weak client] in
+            guard let self, let client else { return }
+            do {
+                try await client.setVideoEnabled(false)
+            } catch {
+                guard self.videoTransitionGeneration == generation,
+                      self.fullDuplex === client,
+                      self.isConversing
+                else { return }
+                self.isVideoSharing = true
+                self.isVideoTransitioning = false
+                RealtimeLog.log("camera: stop after backgrounding failed — \(error.localizedDescription)")
+                return
+            }
+            guard self.videoTransitionGeneration == generation,
+                  self.fullDuplex === client
+            else { return }
+            self.isVideoTransitioning = false
+        }
     }
 
     /// Put the card up for a call that is up.
@@ -1427,7 +1456,28 @@ class RealtimeService: ObservableObject {
             // second, but the screen has already left the call. Do not let the client's
             // late opening-release callback keep the idle orb in its purple muted state.
             if !isConversing, micHeldForOpening { micHeldForOpening = false }
+            if !isConversing {
+                videoTransitionGeneration &+= 1
+                if isVideoSharing || isVideoTransitioning, let client = fullDuplex {
+                    Task {
+                        do {
+                            try await client.setVideoEnabled(false)
+                        } catch {
+                            RealtimeLog.log("camera: stop during call teardown failed — \(error.localizedDescription)")
+                        }
+                    }
+                }
+                isVideoSharing = false
+                isVideoTransitioning = false
+            }
         }
+    }
+    @Published var isVideoSharing = false
+    @Published var isVideoTransitioning = false
+    private var videoTransitionGeneration: UInt = 0
+
+    var isLiveVideoAvailable: Bool {
+        isConversing && !LocalVoiceSettings.allLocal && fullDuplex != nil
     }
 
     /// True once the microphone is open and the phone is transcribing — which happens
@@ -1482,6 +1532,8 @@ class RealtimeService: ObservableObject {
         voiceNotice = nil
         isConversing = true
         isMuted = false
+        isVideoSharing = false
+        isVideoTransitioning = false
         clearMuteSettling()
         // A memo posting mid-call would be a write-capable agent that `maxLiveDispatches`
         // cannot see — that cap counts only the dispatches this call started. Set before
@@ -1731,6 +1783,46 @@ class RealtimeService: ObservableObject {
             isMuteSettling = false
         }
         RealtimeLog.log("conversation: mic \(muted ? "muted" : "live")")
+    }
+
+    /// Turn the camera track on only after the screen has requested permission.
+    /// Returns an error string for the call UI to present; the voice call stays up.
+    func setConversationVideoEnabled(_ enabled: Bool) async -> String? {
+        guard !LocalVoiceSettings.allLocal else {
+            return "Live video requires a GPT-Live voice call."
+        }
+        guard isConversing, let client = fullDuplex else {
+            return "Live video is available only during an active GPT-Live call."
+        }
+        guard !isVideoTransitioning else { return nil }
+        if enabled == isVideoSharing { return nil }
+
+        videoTransitionGeneration &+= 1
+        let generation = videoTransitionGeneration
+        isVideoTransitioning = true
+        defer {
+            if videoTransitionGeneration == generation {
+                isVideoTransitioning = false
+            }
+        }
+        do {
+            try await client.setVideoEnabled(enabled)
+            guard isConversing, fullDuplex === client else {
+                do {
+                    try await client.setVideoEnabled(false)
+                } catch {
+                    RealtimeLog.log("camera: cleanup after call ended failed — \(error.localizedDescription)")
+                }
+                isVideoSharing = false
+                return nil
+            }
+            isVideoSharing = enabled
+            return nil
+        } catch is CancellationError {
+            return nil
+        } catch {
+            return error.localizedDescription
+        }
     }
 
     /// Stop the assistant mid-response.

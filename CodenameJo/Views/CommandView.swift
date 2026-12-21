@@ -19,11 +19,19 @@ private enum CommandLayout {
     static let dialHintDials = 3
 }
 
+private struct CommandCameraAlert: Identifiable {
+    let id = UUID()
+    let title: String
+    let message: String
+    let openSettings: Bool
+}
+
 /// Everything the voice screen can do that isn't drawing.
 protocol CommandViewHandler {
     // Unwired: nothing on this screen interrupts a reply — talking over it does.
     // func interrupt()
     func toggleConversationMute()
+    func toggleConversationVideo(viewModel: CommandViewModel)
     func endConversation()
     func conversationTapped(viewModel: CommandViewModel)
     func memoTapped(viewModel: CommandViewModel)
@@ -90,6 +98,25 @@ struct CommandView<Interactor: ViewWithModelLifecycleObserver<CommandViewModel> 
             Button("Cancel", role: .cancel) { }
         } message: {
             Text("Codename Jo needs microphone access to hear you. Enable it in Settings.")
+        }
+        .alert(item: $viewModel.cameraAlert) { alert in
+            if alert.openSettings {
+                return Alert(
+                    title: Text(alert.title),
+                    message: Text(alert.message),
+                    primaryButton: .default(Text("Open Settings")) {
+                        if let url = URL(string: UIApplication.openSettingsURLString) {
+                            UIApplication.shared.open(url)
+                        }
+                    },
+                    secondaryButton: .cancel()
+                )
+            }
+            return Alert(
+                title: Text(alert.title),
+                message: Text(alert.message),
+                dismissButton: .default(Text("OK"))
+            )
         }
         // A note the mic closed at the two-minute cap; nothing else holds its URL.
         .onChange(of: memoRecorder.unclaimedURL) { _, url in
@@ -475,6 +502,35 @@ struct CommandView<Interactor: ViewWithModelLifecycleObserver<CommandViewModel> 
                 )
                 .accessibilityIdentifier("muteButton")
 
+                if realtimeService.isLiveVideoAvailable {
+                    Button {
+                        interactor.toggleConversationVideo(viewModel: viewModel)
+                    } label: {
+                        Label(
+                            realtimeService.isVideoSharing ? "Stop video" : "Share video",
+                            systemImage: realtimeService.isVideoSharing ? "video.fill" : "video"
+                        )
+                        .labelStyle(.iconOnly)
+                        .opacity(realtimeService.isVideoTransitioning ? 0.4 : 1)
+                    }
+                    .tint(realtimeService.isVideoSharing ? Theme.error : Theme.textSecondary)
+                    .disabled(
+                        realtimeService.isVideoTransitioning
+                            || viewModel.cameraPermissionPending
+                            || !realtimeService.sessionState.isActive
+                    )
+                    .accessibilityLabel(realtimeService.isVideoSharing ? "Stop video sharing" : "Share video")
+                    .accessibilityValue(
+                        realtimeService.isVideoTransitioning
+                            ? "Starting or stopping"
+                            : (viewModel.cameraPermissionPending
+                                ? "Waiting for permission"
+                                : (realtimeService.isVideoSharing ? "On" : "Off"))
+                    )
+                    .accessibilityHint("Shares live video from this device's camera during this call.")
+                    .accessibilityIdentifier("videoButton")
+                }
+
                 Spacer()
 
                 Button {
@@ -699,6 +755,8 @@ final class CommandViewModel: ViewModel {
     /// is held shut until the opening ends. Cleared when the call first hands the user the floor.
     @Published var assistantOpensFirst: Bool
     @Published var showMicDenied = false
+    @Published fileprivate var cameraAlert: CommandCameraAlert?
+    @Published fileprivate var cameraPermissionPending = false
     /// Why a note couldn't be started. Published so a mic that failed to open doesn't look like silence.
     @Published var memoRefusal: String?
 
@@ -863,6 +921,68 @@ extension CommandViewInteractor: CommandViewHandler {
     func toggleConversationMute() {
         let muted = !realtimeService.isMuted
         realtimeService.setConversationMuted(muted)
+    }
+
+    func toggleConversationVideo(viewModel: CommandViewModel) {
+        guard realtimeService.isConversing,
+              realtimeService.sessionState.isActive,
+              !realtimeService.isVideoTransitioning
+        else { return }
+
+        if realtimeService.isVideoSharing {
+            setConversationVideoEnabled(false, viewModel: viewModel)
+            return
+        }
+
+        switch AVCaptureDevice.authorizationStatus(for: .video) {
+        case .authorized:
+            setConversationVideoEnabled(true, viewModel: viewModel)
+        case .notDetermined:
+            viewModel.cameraPermissionPending = true
+            AVCaptureDevice.requestAccess(for: .video) { [weak self, weak viewModel] granted in
+                Task { @MainActor in
+                    guard let viewModel else { return }
+                    viewModel.cameraPermissionPending = false
+                    guard let self,
+                          self.realtimeService.isConversing,
+                          UIApplication.shared.applicationState == .active
+                    else { return }
+                    if granted {
+                        self.setConversationVideoEnabled(true, viewModel: viewModel)
+                    } else {
+                        viewModel.cameraAlert = CommandCameraAlert(
+                            title: "Camera Access Needed",
+                            message: "Allow camera access in Settings to share live video with Jo. The camera stays off until you turn on Video during a call.",
+                            openSettings: true
+                        )
+                    }
+                }
+            }
+        case .denied, .restricted:
+            viewModel.cameraAlert = CommandCameraAlert(
+                title: "Camera Access Needed",
+                message: "Allow camera access in Settings to share live video with Jo. The camera stays off until you turn on Video during a call.",
+                openSettings: true
+            )
+        @unknown default:
+            viewModel.cameraAlert = CommandCameraAlert(
+                title: "Camera Unavailable",
+                message: "This device could not confirm camera permission.",
+                openSettings: false
+            )
+        }
+    }
+
+    private func setConversationVideoEnabled(_ enabled: Bool, viewModel: CommandViewModel) {
+        Task {
+            guard let message = await realtimeService.setConversationVideoEnabled(enabled) else { return }
+            guard realtimeService.isConversing else { return }
+            viewModel.cameraAlert = CommandCameraAlert(
+                title: enabled ? "Couldn't Start Video" : "Couldn't Stop Video",
+                message: message,
+                openSettings: false
+            )
+        }
     }
 
     /// End the call and its conversation; the queue goes too, since it belongs to that conversation.
